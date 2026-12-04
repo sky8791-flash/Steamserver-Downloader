@@ -1,0 +1,11 @@
+// Windows resource script for Steamserver-Downloader.
+//
+// The icon is embedded into the executable so Explorer, the taskbar, Alt-Tab
+// and the window title bar all pick it up from the file itself. A separate
+// manifest would be required for hi-DPI awareness; Slint already sets that at
+// runtime, so only the icon is declared here.
+
+1 ICON "app.ico"
+
+// Version information is intentionally omitted: the crate version lives in
+// Cargo.toml and Cargo.lock, and duplicating it here would drift.

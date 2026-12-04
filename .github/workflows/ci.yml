@@ -1,0 +1,50 @@
+name: ci
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --locked --release
+
+      - name: Package release
+        shell: pwsh
+        run: ./scripts/package-release.ps1
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Steamserver-Downloader-${{ github.sha }}
+          path: |
+            dist/Steamserver-Downloader-*-win-x64.zip
+            dist/Steamserver-Downloader-*-win-x64.zip.sha256
+          if-no-files-found: error

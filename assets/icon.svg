@@ -1,0 +1,14 @@
+<!-- Steamserver-Downloader icon. Generated to match scripts/make-icon.py. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect x="16" y="16" width="480" height="480"
+        rx="108" fill="rgb(246,247,248)" stroke="rgb(225,229,232)" stroke-width="4"/>
+  <path d="M 152 118 L 256 226 L 360 118"
+        fill="none" stroke="rgb(43,107,124)" stroke-width="58"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="134" y="296" width="244" height="96"
+        rx="22" fill="rgb(26,33,39)"/>
+  <rect x="168" y="326" width="176" height="16"
+        rx="8" fill="rgb(246,247,248)"/>
+  <rect x="168" y="368" width="176" height="16"
+        rx="8" fill="rgb(246,247,248)"/>
+</svg>

@@ -1,0 +1,10 @@
+/target/
+/.codegraph/
+/.build-tools/
+/.cargo-home/
+/data/
+/dist/
+metadata.json
+*.tmp
+*.log
+*.rs.bk

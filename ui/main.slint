@@ -1,0 +1,1741 @@
+// Steamserver-Downloader — 界面：纸白墨色、单一强调色的安静控制台。
+// 只依赖 Slint 内建元素 + std-widgets 的 ScrollView；配色集中在 Skin 全局，
+// 深浅两套语义一致，由 MainWindow.dark 双向绑定驱动。
+
+import { ScrollView } from "std-widgets.slint";
+
+export struct GameItem {
+    id: string,
+    name: string,
+    app-id: string,
+    login-hint: string,
+    // Public branch build, e.g. "build 27133316"; "版本未知" until fetched.
+    version: string,
+    featured: bool,
+    favorite: bool,
+}
+
+export struct TaskItem {
+    id: string,
+    name: string,
+    app-id: string,
+    status: string,
+    progress: string,
+    install-dir: string,
+    removable: bool,
+    retryable: bool,
+    recovery-required: bool,
+    recovery-recommended: int,
+    log-available: bool,
+}
+
+export struct UiText {
+    setup-welcome: string,
+    setup-source: string,
+    setup-directory: string,
+    setup-ready: string,
+    setup-welcome-body: string,
+    setup-source-body: string,
+    setup-directory-body: string,
+    setup-ready-body: string,
+    back: string,
+    next: string,
+    start: string,
+    managed: string,
+    manual: string,
+    browse: string,
+    choose: string,
+
+    nav-download: string,
+    nav-tasks: string,
+    nav-settings: string,
+    portable: string,
+    page-download: string,
+    page-tasks: string,
+    page-settings: string,
+    subtitle-download: string,
+    subtitle-tasks: string,
+    subtitle-settings: string,
+    queue-paused: string,
+    diagnostics: string,
+    exit: string,
+
+    search-placeholder: string,
+    filter-all: string,
+    filter-featured: string,
+    filter-favorites: string,
+    favorite-add: string,
+    favorite-remove: string,
+    refresh-versions: string,
+    no-games: string,
+    manual-app-id: string,
+    app-id-placeholder: string,
+    add-custom: string,
+
+    install-directory: string,
+    install-dir-placeholder: string,
+    open: string,
+    login-method: string,
+    anonymous-login: string,
+    steam-account: string,
+    account-scope: string,
+    username-placeholder: string,
+    password-placeholder: string,
+    guard-placeholder: string,
+    advanced-closed: string,
+    advanced-open: string,
+    beta-branch-placeholder: string,
+    beta-password-placeholder: string,
+
+    pause-queue: string,
+    resume-queue: string,
+    log-folder: string,
+    start-download: string,
+    logs: string,
+    stop-task: string,
+    complete-switch: string,
+    restore-previous: string,
+    discard-staging: string,
+    retry: string,
+    remove: string,
+    empty-tasks: string,
+
+    steamcmd-management: string,
+    source: string,
+    manual-path-placeholder: string,
+    open-location: string,
+    auto-download: string,
+    server-directory: string,
+    default-root: string,
+    root-placeholder: string,
+    network: string,
+    proxy: string,
+    proxy-placeholder: string,
+    proxy-hint: string,
+    test-proxy: string,
+    clear-catalog-cache: string,
+
+    account-credentials: string,
+    save-username: string,
+    save-password: string,
+    credential-hint: string,
+    appearance-language: string,
+    theme: string,
+    theme-system: string,
+    dark: string,
+    light: string,
+    language: string,
+    chinese: string,
+    english: string,
+    appearance-hint: string,
+
+    program-update: string,
+    auto-check: string,
+    update-channel: string,
+    stable: string,
+    preview: string,
+    install-update: string,
+    quit-and-install-update: string,
+    update-confirm-title: string,
+    update-confirm-body: string,
+    update-wait-task: string,
+    update-stop-all: string,
+    update-cancel: string,
+    export-diagnostics: string,
+    quit-app: string,
+    view-logs: string,
+    no-logs: string,
+}
+
+// ---------------------------------------------------------------- 配色
+export global Skin {
+    in-out property <bool> dark: true;
+
+    // 画布与表面
+    out property <color> canvas: dark ? #13171b : #f6f7f8;
+    out property <color> surface: dark ? #1b2026 : #ffffff;
+    out property <color> sunken: dark ? #0f1317 : #eceff1;
+    out property <color> field: dark ? #171c21 : #ffffff;
+    out property <color> field-focus: dark ? #1b2127 : #ffffff;
+    out property <color> field-disabled: dark ? #14181c : #f0f2f4;
+    out property <color> hover: dark ? #212830 : #eef1f3;
+    out property <color> pressed: dark ? #28323b : #e4e8eb;
+
+    // 结构线
+    out property <color> line: dark ? #272e36 : #e1e5e8;
+    out property <color> line-soft: dark ? #1f252c : #eceff1;
+    out property <color> line-strong: dark ? #38424c : #cdd3d8;
+
+    // 文字
+    out property <color> ink: dark ? #e9eef2 : #1a2127;
+    out property <color> ink-2: dark ? #a6b0ba : #59646e;
+    out property <color> ink-3: dark ? #6f7b86 : #8d979f;
+    out property <color> ink-on-accent: dark ? #0e1418 : #ffffff;
+
+    // 唯一强调色：青灰蓝，只用于主动作、选中与进度
+    out property <color> accent: dark ? #6db1c0 : #2b6b7c;
+    out property <color> accent-hover: dark ? #7fc0ce : #255e6d;
+    out property <color> accent-press: dark ? #5b9eac : #1f505d;
+    out property <color> accent-disabled: dark ? #24323a : #d9e3e6;
+    out property <color> accent-soft: dark ? #1c2930 : #e6eff1;
+    out property <color> focus: dark ? #8cc3cf : #2b6b7c;
+
+    // 状态色：只用于任务结果
+    out property <color> ok: dark ? #74b79b : #3a7d62;
+    out property <color> warn: dark ? #cfa869 : #946c2b;
+    out property <color> bad: dark ? #d08a85 : #9c4a45;
+}
+
+// ---------------------------------------------------------------- 基础件
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Skin.line;
+}
+
+component Heading inherits Text {
+    color: Skin.ink;
+    font-size: 15px;
+    font-weight: 600;
+}
+
+component Label inherits Text {
+    color: Skin.ink-2;
+    font-size: 12px;
+}
+
+component Hint inherits Text {
+    color: Skin.ink-3;
+    font-size: 11px;
+}
+
+component Field inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    in property <InputType> input-type: InputType.text;
+    in property <bool> enabled: true;
+
+    callback edited(string);
+    callback accepted(string);
+
+    height: 34px;
+    min-width: 120px;
+    horizontal-stretch: 1;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Skin.line;
+    background: Skin.field;
+
+    forward-focus: input;
+    accessible-role: text-input;
+    accessible-enabled: root.enabled;
+    accessible-value <=> root.text;
+    accessible-placeholder-text: root.placeholder-text;
+
+    states [
+        focused when input.has-focus : {
+            border-color: Skin.focus;
+            background: Skin.field-focus;
+        }
+        disabled when !root.enabled : {
+            border-color: Skin.line-soft;
+            background: Skin.field-disabled;
+        }
+    ]
+
+    if root.text == "" : Text {
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.placeholder-text;
+        color: Skin.ink-3;
+        font-size: 12px;
+        overflow: elide;
+    }
+
+    input := TextInput {
+        accessible-role: none;
+        x: 12px;
+        width: parent.width - 24px;
+        height: parent.height;
+        vertical-alignment: center;
+        color: Skin.ink;
+        font-size: 12px;
+        text <=> root.text;
+        input-type: root.input-type;
+        enabled: root.enabled;
+
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(self.text); }
+    }
+}
+
+component Action inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> quiet;
+    in property <bool> enabled: true;
+
+    callback clicked;
+
+    height: 34px;
+    min-width: max(64px, label-row.min-width);
+    horizontal-stretch: 0;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.primary ? Skin.accent : (root.quiet ? transparent : Skin.line);
+    background: root.primary ? Skin.accent : (root.quiet ? transparent : Skin.surface);
+
+    label-row := HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        alignment: center;
+
+        Text {
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: root.text;
+            font-size: 12px;
+            font-weight: root.primary ? 600 : 400;
+            color: root.primary ? Skin.ink-on-accent : Skin.ink;
+            opacity: root.enabled ? 1 : 0.5;
+        }
+    }
+
+    forward-focus: focus;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.text;
+    // The accessible action is the single activation path for keyboard and
+    // assistive technology. Handling Space/Return here as well would fire every
+    // callback twice for screen-reader and keyboard users.
+    accessible-action-default => {
+        if (root.enabled) { root.clicked(); }
+    }
+
+    states [
+        hover when touch.has-hover && root.enabled : {
+            background: root.primary ? Skin.accent-hover : Skin.hover;
+        }
+        pressed when touch.pressed && root.enabled : {
+            background: root.primary ? Skin.accent-press : Skin.pressed;
+        }
+        focused when focus.has-focus && root.enabled : {
+            border-color: Skin.focus;
+        }
+        disabled when !root.enabled : {
+            background: root.primary ? Skin.accent-disabled : transparent;
+            border-color: root.primary ? transparent : Skin.line-soft;
+        }
+    ]
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    // Focusable but not clickable: activation is handled by
+    // `accessible-action-default`, so one key press fires one callback.
+    focus := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled;
+    }
+}
+
+component Check inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+
+    callback toggled;
+
+    height: 30px;
+    horizontal-stretch: 0;
+    forward-focus: focus;
+    accessible-role: checkbox;
+    accessible-enabled: root.enabled;
+    accessible-label: root.text;
+    accessible-checked <=> root.checked;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
+    states [
+        focused when focus.has-focus && root.enabled : {
+            box.border-color: Skin.focus;
+        }
+    ]
+
+    HorizontalLayout {
+        spacing: 10px;
+
+        box := Rectangle {
+            width: 16px;
+            height: 16px;
+            border-radius: 4px;
+            border-width: 1px;
+            border-color: root.checked ? Skin.accent : Skin.line-strong;
+            background: root.checked ? Skin.accent : transparent;
+
+            if root.checked : Rectangle {
+                x: (parent.width - 6px) / 2;
+                y: (parent.height - 6px) / 2;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Skin.ink-on-accent;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: root.enabled ? Skin.ink : Skin.ink-3;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.enabled) {
+                root.checked = !root.checked;
+                root.toggled();
+            }
+        }
+    }
+
+    focus := FocusScope {
+        x: 0;
+        width: 0;
+        enabled: root.enabled;
+    }
+}
+
+component Segmented inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index;
+
+    callback selected(int);
+
+    height: 34px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Skin.line;
+    background: Skin.sunken;
+
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+
+        for item[i] in root.model : Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 3px;
+            border-width: 1px;
+            border-color: i == root.current-index ? Skin.line : transparent;
+            background: i == root.current-index ? Skin.surface : transparent;
+
+            states [
+                hover when seg-touch.has-hover && i != root.current-index : {
+                    background: Skin.hover;
+                }
+            ]
+
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: item;
+                font-size: 12px;
+                font-weight: i == root.current-index ? 600 : 400;
+                color: i == root.current-index ? Skin.ink : Skin.ink-2;
+            }
+
+            seg-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.current-index = i;
+                    root.selected(i);
+                }
+            }
+        }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+
+    callback clicked;
+
+    height: 34px;
+    border-radius: 5px;
+
+    states [
+        hover when nav-touch.has-hover && !root.active : {
+            background: Skin.hover;
+        }
+    ]
+
+    Rectangle {
+        x: 0;
+        y: (parent.height - 16px) / 2;
+        width: 2px;
+        height: 16px;
+        border-radius: 1px;
+        background: root.active ? Skin.accent : transparent;
+    }
+
+    Text {
+        x: 14px;
+        width: parent.width - 14px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.text;
+        font-size: 13px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? Skin.ink : Skin.ink-2;
+    }
+
+    nav-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Steamserver Downloader";
+    min-width: 980px;
+    min-height: 640px;
+    // preferred-width 交给 winit 的首选尺寸；这里不再声明，避免根布局按首选宽度排版
+    background: Skin.canvas;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+
+    in-out property <bool> dark <=> Skin.dark;
+    in-out property <string> version: "0.1.0";
+    in-out property <int> page: 0;
+    in-out property <string> search-text;
+    in-out property <int> catalog-filter: 0;
+    in-out property <string> manual-app-id;
+    in-out property <string> selected-name: "请选择服务端";
+    in-out property <string> selected-app-id: "—";
+    in-out property <string> selected-login-hint: "—";
+    in-out property <string> selected-version: "最新版本：尚未获取";
+    in-out property <string> selected-installed: "本地未安装";
+    in-out property <string> install-dir;
+    in-out property <string> steamcmd-path: "尚未配置 SteamCMD";
+    in-out property <string> queue-state: "队列空闲";
+    in-out property <string> task-status: "等待任务";
+    in-out property <string> progress-text: "0%";
+    in-out property <float> progress-value: 0;
+    in-out property <string> data-metrics: "已用 0 B / 总量未知";
+    in-out property <string> notice: "选择服务端后即可创建下载任务。";
+    in-out property <string> beta-branch;
+    in-out property <string> beta-password;
+    in-out property <bool> advanced-open: false;
+    in-out property <bool> running: false;
+    in-out property <bool> can-start: false;
+    in-out property <bool> queue-paused: false;
+    in-out property <bool> auto-update: true;
+    in-out property <int> update-channel: 0;
+    in-out property <bool> save-username: true;
+    in-out property <bool> save-password: false;
+    in-out property <string> username;
+    in-out property <string> password;
+    in-out property <string> steam-guard;
+    in-out property <int> login-mode: 0;
+    in-out property <int> theme-mode: 0;
+    in-out property <int> language-mode: 0;
+    in-out property <int> steamcmd-source: 0;
+    in-out property <string> manual-steamcmd-path;
+    in-out property <string> servers-root;
+    in-out property <string> proxy-url;
+    in-out property <string> settings-hint;
+    in-out property <string> updater-state: "未检查更新";
+    in-out property <float> updater-progress: 0;
+    in-out property <bool> update-ready: false;
+    in-out property <bool> update-confirm-open: false;
+    in-out property <string> recovery-hint: "失败、已停止或中断的任务可重试；排队中的任务可移除。";
+    in-out property <bool> setup-open: false;
+    in-out property <int> setup-step: 0;
+    in-out property <bool> setup-source-valid: true;
+    in-out property <bool> setup-directory-valid: true;
+    in-out property <UiText> labels;
+    in-out property <[GameItem]> games;
+    in-out property <[TaskItem]> tasks;
+    in-out property <[string]> log-lines;
+
+    callback select-game(int);
+    callback start-download();
+    callback stop-download();
+    callback nav(int);
+    callback search-changed(string);
+    callback toggle-favorite(int);
+    callback manual-app-id-changed(string);
+    callback browse-install-dir();
+    callback install-dir-accepted(string);
+    callback pick-servers-root();
+    callback browse-steamcmd();
+    callback pick-steamcmd-file();
+    callback install-steamcmd();
+    callback open-install-dir();
+    callback open-log-dir();
+    callback refresh-versions();
+    callback clear-catalog-cache();
+    callback toggle-queue();
+    callback remove-task(int);
+    callback retry-task(int);
+    callback recover-task(int, int);
+    callback open-task-log(int);
+    callback update-wait();
+    callback update-stop();
+    callback update-cancel();
+    callback save-custom();
+    callback remove-custom(int);
+    callback settings-changed();
+    callback choose-theme(int);
+    callback export-diagnostics();
+    callback test-proxy();
+    callback check-updates();
+    callback quit-app();
+    callback close-to-tray();
+    callback setup-next();
+    callback setup-back();
+    callback setup-finish();
+
+
+    // Slint 的布局挂在 Window 根上时只按首选尺寸排版；装进铺满窗口的 Rectangle 后
+    // 才会跟随窗口大小，最大化或拖动边缘时布局才同步（否则右侧整块留白）。
+    root-box := Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        spacing: 0px;
+
+        // ---------- 左侧导航 ----------
+        Rectangle {
+            width: 196px;
+            background: Skin.canvas;
+
+            VerticalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                padding-top: 26px;
+                padding-bottom: 20px;
+                spacing: 4px;
+
+                Text {
+                    text: "Steamserver";
+                    color: Skin.ink;
+                    font-size: 15px;
+                    font-weight: 600;
+                    height: 22px;
+                }
+                Text {
+                    text: "Downloader  " + root.version;
+                    color: Skin.ink-3;
+                    font-size: 11px;
+                    height: 18px;
+                }
+                Rectangle { height: 22px; background: transparent; }
+
+                NavItem {
+                    text: root.labels.nav-download;
+                    active: root.page == 0;
+                    clicked => { root.nav(0); }
+                }
+                NavItem {
+                    text: root.labels.nav-tasks;
+                    active: root.page == 1;
+                    clicked => { root.nav(1); }
+                }
+                NavItem {
+                    text: root.labels.nav-settings;
+                    active: root.page == 2;
+                    clicked => { root.nav(2); }
+                }
+
+                Rectangle { vertical-stretch: 1; background: transparent; }
+
+                Hint { text: "SteamCMD"; height: 16px; }
+                Text {
+                    text: root.steamcmd-path;
+                    color: Skin.ink-3;
+                    font-size: 11px;
+                    height: 18px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                Rectangle { height: 8px; background: transparent; }
+                Hint { text: root.labels.portable; height: 16px; }
+            }
+        }
+
+        // ---------- 右侧主区 ----------
+        main-band := Rectangle {
+            horizontal-stretch: 1;
+            background: transparent;
+
+            // 页眉
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 78px;
+                background: Skin.canvas;
+
+                HorizontalLayout {
+                    padding-left: 30px;
+                    padding-right: 30px;
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 3px;
+
+                        Text {
+                            text: root.page == 0 ? root.labels.page-download
+                                : root.page == 1 ? root.labels.page-tasks
+                                : root.labels.page-settings;
+                            color: Skin.ink;
+                            font-size: 20px;
+                            font-weight: 600;
+                        }
+                        Hint {
+                            text: root.page == 0
+                                ? root.labels.subtitle-download
+                                : root.page == 1 ? root.labels.subtitle-tasks
+                                : root.labels.subtitle-settings;
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+
+                    Rectangle {
+                        width: 108px;
+                        height: 26px;
+                        border-radius: 13px;
+                        border-width: 1px;
+                        border-color: root.queue-paused ? Skin.warn : Skin.line;
+                        background: transparent;
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            text: root.queue-paused ? root.labels.queue-paused : root.queue-state;
+                            color: root.queue-paused ? Skin.warn : Skin.ink-2;
+                            font-size: 11px;
+                        }
+                    }
+                    Action {
+                        text: root.labels.diagnostics;
+                        quiet: true;
+                        clicked => { root.export-diagnostics(); }
+                    }
+                    Action {
+                        text: root.labels.exit;
+                        quiet: true;
+                        clicked => { root.quit-app(); }
+                    }
+                }
+            }
+
+            // ---------- 下载页 ----------
+            if root.page == 0 : page-download := Rectangle {
+                x: 0px;
+                y: 78px;
+                width: parent.width;
+                height: parent.height - 206px;
+                background: transparent;
+
+                HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                padding-left: 30px;
+                padding-right: 30px;
+                padding-top: 6px;
+                padding-bottom: 18px;
+                spacing: 30px;
+
+                // 左：目录
+                VerticalLayout {
+                    width: 320px;
+                    spacing: 8px;
+
+                    Field {
+                        text <=> root.search-text;
+                        placeholder-text: root.labels.search-placeholder;
+                        edited(text) => { root.search-changed(text); }
+                    }
+
+                    Segmented {
+                        model: [
+                            root.labels.filter-all,
+                            root.labels.filter-featured,
+                            root.labels.filter-favorites
+                        ];
+                        current-index <=> root.catalog-filter;
+                        selected(index) => {
+                            root.search-changed(root.search-text);
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Action {
+                            text: root.labels.refresh-versions;
+                            quiet: true;
+                            clicked => { root.refresh-versions(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Skin.line;
+                        background: Skin.surface;
+
+                        ScrollView {
+                            VerticalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 2px;
+
+                                for game[i] in root.games : Rectangle {
+                                    height: 48px;
+                                    border-radius: 4px;
+                                    background: game.app-id == root.selected-app-id ? Skin.accent-soft : transparent;
+
+                                    states [
+                                        hover when row-touch.has-hover && game.app-id != root.selected-app-id : {
+                                            background: Skin.hover;
+                                        }
+                                    ]
+
+                                    Rectangle {
+                                        x: 0;
+                                        y: (parent.height - 18px) / 2;
+                                        width: 2px;
+                                        height: 18px;
+                                        border-radius: 1px;
+                                        background: game.app-id == root.selected-app-id ? Skin.accent : transparent;
+                                    }
+
+                                    Text {
+                                        x: 12px;
+                                        y: 8px;
+                                        width: parent.width - (game.featured ? 60px : 84px);
+                                        text: game.name;
+                                        color: Skin.ink;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        x: 12px;
+                                        y: 26px;
+                                        width: parent.width - (game.featured ? 60px : 84px);
+                                        text: "App " + game.app-id + " · " + game.version;
+                                        color: Skin.ink-3;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+
+                                    row-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.select-game(i); }
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width - 52px;
+                                        y: (parent.height - 20px) / 2;
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 10px;
+                                        background: favorite-touch.has-hover ? Skin.hover : transparent;
+
+                                        Text {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            text: game.favorite ? "★" : "☆";
+                                            color: game.favorite ? Skin.accent : Skin.ink-3;
+                                            font-size: 14px;
+                                        }
+
+                                        favorite-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            accessible-role: button;
+                                            accessible-label: game.favorite
+                                                ? root.labels.favorite-remove
+                                                : root.labels.favorite-add;
+                                            accessible-action-default => {
+                                                root.toggle-favorite(i);
+                                            }
+                                            clicked => { root.toggle-favorite(i); }
+                                        }
+                                    }
+
+                                    if !game.featured : Rectangle {
+                                        x: parent.width - 28px;
+                                        y: (parent.height - 20px) / 2;
+                                        width: 20px;
+                                        height: 20px;
+                                        border-radius: 10px;
+                                        background: delete-touch.has-hover ? Skin.bad : transparent;
+
+                                        Text {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            text: "×";
+                                            color: delete-touch.has-hover ? Skin.ink-on-accent : Skin.ink-3;
+                                            font-size: 13px;
+                                        }
+
+                                        delete-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.remove-custom(i); }
+                                        }
+                                    }
+                                }
+
+                                if root.games.length == 0 : Text {
+                                    text: root.labels.no-games;
+                                    color: Skin.ink-3;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    height: 56px;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Hint { text: root.labels.manual-app-id; height: 16px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            text <=> root.manual-app-id;
+                            placeholder-text: root.labels.app-id-placeholder;
+                            edited(text) => { root.manual-app-id-changed(text); }
+                        }
+                        Action {
+                            text: root.labels.add-custom;
+                            enabled: root.can-start;
+                            clicked => { root.save-custom(); }
+                        }
+                    }
+                }
+
+                // 右：安装详情
+                VerticalLayout {
+                    width: page-download.width - 410px;
+                    spacing: 10px;
+
+                    Text {
+                        text: root.selected-name;
+                        color: Skin.ink;
+                        font-size: 17px;
+                        font-weight: 600;
+                        overflow: elide;
+                        height: 26px;
+                    }
+                    Hint {
+                        text: "App ID  " + root.selected-app-id + "      " + root.selected-login-hint;
+                        height: 16px;
+                    }
+                    Hint {
+                        text: root.selected-version;
+                        height: 16px;
+                        overflow: elide;
+                    }
+                    Hint {
+                        text: root.selected-installed;
+                        height: 16px;
+                    }
+
+                    Rectangle { height: 6px; background: transparent; }
+                    Divider { }
+                    Rectangle { height: 2px; background: transparent; }
+
+                    Label { text: root.labels.install-directory; height: 18px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            text <=> root.install-dir;
+                            placeholder-text: root.labels.install-dir-placeholder;
+                            accepted(text) => { root.install-dir-accepted(text); }
+                        }
+                        Action { text: root.labels.choose; clicked => { root.browse-install-dir(); } }
+                        Action { text: root.labels.open; clicked => { root.open-install-dir(); } }
+                    }
+
+                    Rectangle { height: 4px; background: transparent; }
+
+                    Label { text: root.labels.login-method; height: 18px; }
+                    Segmented {
+                        width: 260px;
+                        horizontal-stretch: 0;
+                        model: [root.labels.anonymous-login, root.labels.steam-account];
+                        current-index <=> root.login-mode;
+                    }
+
+                    if root.login-mode == 1 : VerticalLayout {
+                        spacing: 6px;
+                        Label { text: root.labels.account-scope; height: 18px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Field {
+                                text <=> root.username;
+                                placeholder-text: root.labels.username-placeholder;
+                            }
+                            Field {
+                                text <=> root.password;
+                                placeholder-text: root.labels.password-placeholder;
+                                input-type: InputType.password;
+                            }
+                            Field {
+                                text <=> root.steam-guard;
+                                placeholder-text: root.labels.guard-placeholder;
+                            }
+                        }
+                    }
+
+                    Rectangle { height: 2px; background: transparent; }
+
+                    Rectangle {
+                        height: 26px;
+                        background: transparent;
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: root.advanced-open ? root.labels.advanced-open : root.labels.advanced-closed;
+                            color: Skin.ink-2;
+                            font-size: 12px;
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.advanced-open = !root.advanced-open; }
+                        }
+                    }
+                    if root.advanced-open : HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            text <=> root.beta-branch;
+                            placeholder-text: root.labels.beta-branch-placeholder;
+                        }
+                        Field {
+                            text <=> root.beta-password;
+                            placeholder-text: root.labels.beta-password-placeholder;
+                            input-type: InputType.password;
+                        }
+                    }
+
+                    Divider { }
+                    Text {
+                        text: root.notice;
+                        color: Skin.ink-2;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        height: 44px;
+                        vertical-alignment: top;
+                        overflow: elide;
+                    }
+
+                    Rectangle { vertical-stretch: 1; background: transparent; }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+
+                        Action {
+                            text: root.queue-paused ? root.labels.resume-queue : root.labels.pause-queue;
+                            clicked => { root.toggle-queue(); }
+                        }
+                        Action { text: root.labels.log-folder; clicked => { root.open-log-dir(); } }
+                        Action {
+                            text: root.labels.start-download;
+                            primary: true;
+                            enabled: root.can-start && !root.running;
+                            clicked => { root.start-download(); }
+                        }
+                    }
+                }
+            }
+            }
+
+            // ---------- 任务页 ----------
+            if root.page == 1 : Rectangle {
+                x: 0px;
+                y: 78px;
+                width: parent.width;
+                height: parent.height - 206px;
+                background: transparent;
+
+                VerticalLayout {
+                padding-left: 30px;
+                padding-right: 30px;
+                padding-top: 6px;
+                padding-bottom: 18px;
+                spacing: 12px;
+                min-width: 0;
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Action {
+                        text: root.queue-paused ? root.labels.resume-queue : root.labels.pause-queue;
+                        clicked => { root.toggle-queue(); }
+                    }
+                    Action { text: root.labels.logs; clicked => { root.open-log-dir(); } }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    Label {
+                        text: root.task-status;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        width: 180px;
+                    }
+                    Action {
+                        text: root.labels.stop-task;
+                        enabled: root.running;
+                        clicked => { root.stop-download(); }
+                    }
+                }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Skin.line;
+                    background: Skin.surface;
+
+                    ScrollView {
+                        VerticalLayout {
+                            padding-left: 6px;
+                            padding-right: 6px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 2px;
+
+                            for task[i] in root.tasks : Rectangle {
+                                height: 52px;
+                                border-radius: 4px;
+                                background: transparent;
+
+                                states [
+                                    hover when task-touch.has-hover : {
+                                        background: Skin.hover;
+                                    }
+                                ]
+
+                                Text {
+                                    x: 12px;
+                                    y: 9px;
+                                    width: parent.width - 260px;
+                                    text: task.name;
+                                    color: Skin.ink;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    x: 12px;
+                                    y: 28px;
+                                    width: parent.width - 260px;
+                                    text: "App " + task.app-id + "   " + task.install-dir;
+                                    color: Skin.ink-3;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    x: parent.width - 236px;
+                                    y: 9px;
+                                    width: 92px;
+                                    text: task.status;
+                                    color: Skin.ink-2;
+                                    font-size: 11px;
+                                    horizontal-alignment: right;
+                                }
+                                Text {
+                                    x: parent.width - 236px;
+                                    y: 28px;
+                                    width: 92px;
+                                    text: task.progress;
+                                    color: Skin.accent;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    horizontal-alignment: right;
+                                }
+
+                                task-touch := TouchArea { }
+
+                                if task.recovery-required : HorizontalLayout {
+                                    x: parent.width - 322px;
+                                    width: 314px;
+                                    height: parent.height;
+                                    spacing: 4px;
+                                    alignment: end;
+
+                                    Action {
+                                        text: root.labels.complete-switch;
+                                        quiet: true;
+                                        clicked => { root.recover-task(i, 0); }
+                                    }
+                                    Action {
+                                        text: root.labels.restore-previous;
+                                        quiet: true;
+                                        clicked => { root.recover-task(i, 1); }
+                                    }
+                                    Action {
+                                        text: root.labels.discard-staging;
+                                        quiet: true;
+                                        clicked => { root.recover-task(i, 2); }
+                                    }
+                                }
+                                if !task.recovery-required : HorizontalLayout {
+                                    x: parent.width - 140px;
+                                    width: 132px;
+                                    height: parent.height;
+                                    spacing: 4px;
+                                    alignment: end;
+
+                                    if task.log-available : Action {
+                                        text: root.labels.logs;
+                                        quiet: true;
+                                        clicked => { root.open-task-log(i); }
+                                    }
+                                    if task.retryable : Action {
+                                        text: root.labels.retry;
+                                        quiet: true;
+                                        clicked => { root.retry-task(i); }
+                                    }
+                                    if task.removable : Action {
+                                        text: root.labels.remove;
+                                        quiet: true;
+                                        clicked => { root.remove-task(i); }
+                                    }
+                                }
+                            }
+
+                            if root.tasks.length == 0 : Text {
+                                text: root.labels.empty-tasks;
+                                color: Skin.ink-3;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                height: 56px;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                Hint {
+                    text: root.recovery-hint;
+                    height: 16px;
+                    overflow: elide;
+                }
+            }
+            }
+
+            // ---------- 设置页 ----------
+            if root.page == 2 : Rectangle {
+                x: 0px;
+                y: 78px;
+                width: parent.width;
+                height: parent.height - 206px;
+                background: transparent;
+
+                ScrollView {
+                    x: 0px;
+                    y: 0px;
+                VerticalLayout {
+                    padding-left: 30px;
+                    padding-right: 30px;
+                    padding-top: 6px;
+                    padding-bottom: 24px;
+                    spacing: 12px;
+
+                    Heading { text: root.labels.steamcmd-management; height: 22px; }
+                    Text {
+                        text: root.steamcmd-path;
+                        color: Skin.ink-2;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        height: 32px;
+                        vertical-alignment: top;
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Label {
+                            text: root.labels.source;
+                            width: 44px;
+                            vertical-alignment: center;
+                        }
+                        Segmented {
+                            width: 300px;
+                            horizontal-stretch: 0;
+                            model: [root.labels.managed, root.labels.manual];
+                            current-index <=> root.steamcmd-source;
+                            selected(index) => { root.settings-changed(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    if root.steamcmd-source == 1 : HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            text <=> root.manual-steamcmd-path;
+                            placeholder-text: root.labels.manual-path-placeholder;
+                            accepted(text) => { root.settings-changed(); }
+                        }
+                        Action { text: root.labels.browse; clicked => { root.pick-steamcmd-file(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Action { text: root.labels.open-location; clicked => { root.browse-steamcmd(); } }
+                        Action { text: root.labels.auto-download; clicked => { root.install-steamcmd(); } }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    Rectangle { height: 6px; background: transparent; }
+                    Divider { }
+                    Rectangle { height: 6px; background: transparent; }
+
+                    Heading { text: root.labels.server-directory; height: 22px; }
+                    Label { text: root.labels.default-root; height: 18px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Field {
+                            text <=> root.servers-root;
+                            placeholder-text: root.labels.root-placeholder;
+                            accepted(text) => { root.settings-changed(); }
+                        }
+                        Action { text: root.labels.choose; clicked => { root.pick-servers-root(); } }
+                        Action { text: root.labels.open; clicked => { root.open-install-dir(); } }
+                    }
+                    Rectangle { height: 6px; background: transparent; }
+                    Divider { }
+                    Rectangle { height: 6px; background: transparent; }
+
+                    Heading { text: root.labels.network; height: 22px; }
+                    Label { text: root.labels.proxy; height: 18px; }
+                    Field {
+                        text <=> root.proxy-url;
+                        placeholder-text: root.labels.proxy-placeholder;
+                        accepted(text) => { root.settings-changed(); }
+                    }
+                    Action {
+                        text: root.labels.test_proxy;
+                        clicked => { root.test-proxy(); }
+                    }
+                    Hint {
+                        text: root.labels.proxy-hint;
+                        height: 16px;
+                    }
+                    Action {
+                        text: root.labels.clear_catalog_cache;
+                        quiet: true;
+                        clicked => { root.clear-catalog-cache(); }
+                    }
+                    Rectangle { height: 6px; background: transparent; }
+                    Divider { }
+                    Rectangle { height: 6px; background: transparent; }
+
+                    Heading { text: root.labels.account-credentials; height: 22px; }
+                    Check {
+                        text: root.labels.save-username;
+                        checked <=> root.save-username;
+                        toggled => { root.settings-changed(); }
+                    }
+                    Check {
+                        text: root.labels.save-password;
+                        checked <=> root.save-password;
+                        toggled => { root.settings-changed(); }
+                    }
+                    Hint {
+                        text: root.labels.credential-hint;
+                        height: 16px;
+                    }
+                    Rectangle { height: 6px; background: transparent; }
+                    Divider { }
+                    Rectangle { height: 6px; background: transparent; }
+
+                    Heading { text: root.labels.appearance-language; height: 22px; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Label {
+                            text: root.labels.theme;
+                            width: 44px;
+                            vertical-alignment: center;
+                        }
+                        Segmented {
+                            width: 300px;
+                            horizontal-stretch: 0;
+                            model: [root.labels.theme-system, root.labels.dark, root.labels.light];
+                            current-index <=> root.theme-mode;
+                            selected(index) => { root.choose-theme(index); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Label {
+                            text: root.labels.language;
+                            width: 44px;
+                            vertical-alignment: center;
+                        }
+                        Segmented {
+                            width: 300px;
+                            horizontal-stretch: 0;
+                            model: [root.labels.chinese, root.labels.english];
+                            current-index <=> root.language-mode;
+                            selected(index) => { root.settings-changed(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    Hint {
+                        text: root.labels.appearance-hint;
+                        height: 16px;
+                    }
+                    Rectangle { height: 6px; background: transparent; }
+                    Divider { }
+                    Rectangle { height: 6px; background: transparent; }
+
+                    Heading { text: root.labels.program-update; height: 22px; }
+                    Check {
+                        text: root.labels.auto-check;
+                        checked <=> root.auto-update;
+                        toggled => { root.settings-changed(); }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Label {
+                            text: root.labels.update-channel;
+                            width: 64px;
+                            vertical-alignment: center;
+                        }
+                        Segmented {
+                            width: 240px;
+                            horizontal-stretch: 0;
+                            model: [root.labels.stable, root.labels.preview];
+                            current-index <=> root.update-channel;
+                            selected(index) => { root.settings-changed(); }
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                    Label { text: root.updater-state; height: 18px; }
+                    Rectangle {
+                        height: 2px;
+                        background: Skin.line;
+
+                        Rectangle {
+                            width: parent.width * root.updater-progress;
+                            height: 2px;
+                            background: Skin.accent;
+                        }
+                    }
+                    Label { text: root.settings-hint; height: 18px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Action {
+                            text: root.update-ready
+                                ? root.labels.quit-and-install-update
+                                : root.labels.install-update;
+                            clicked => { root.check-updates(); }
+                        }
+                        Action { text: root.labels.export-diagnostics; clicked => { root.export-diagnostics(); } }
+                        Action { text: root.labels.quit-app; clicked => { root.quit-app(); } }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                    }
+                }
+            }
+            }
+
+            // ---------- 底部状态与日志 ----------
+            Rectangle {
+                x: 0px;
+                y: parent.height - 128px;
+                width: parent.width;
+                height: 128px;
+                background: Skin.canvas;
+
+                VerticalLayout {
+                    padding-left: 30px;
+                    padding-right: 30px;
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: root.task-status;
+                            color: Skin.ink;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            width: 150px;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.progress-text;
+                            color: Skin.accent;
+                            font-size: 13px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            width: 72px;
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        Text {
+                            text: root.data-metrics;
+                            color: Skin.ink-2;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            width: 220px;
+                            horizontal-alignment: right;
+                            overflow: elide;
+                        }
+                        Action {
+                            text: root.labels.view-logs;
+                            quiet: true;
+                            clicked => { root.open-log-dir(); }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 2px;
+                        background: Skin.line;
+
+                        Rectangle {
+                            width: parent.width * root.progress-value;
+                            height: 2px;
+                            background: Skin.accent;
+                        }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 5px;
+                        background: Skin.sunken;
+
+                        Text {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: root.log-lines.length > 0
+                                ? root.log-lines[root.log-lines.length - 1]
+                                : root.labels.no-logs;
+                            color: Skin.ink-2;
+                            font-family: "Consolas";
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.update-confirm-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000066;
+
+        Rectangle {
+            x: (parent.width - 440px) / 2;
+            y: (parent.height - 232px) / 2;
+            width: 440px;
+            height: 232px;
+            background: Skin.surface;
+            border-width: 1px;
+            border-color: Skin.line;
+            border-radius: 6px;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+
+                Text {
+                    text: root.labels.update-confirm-title;
+                    color: Skin.ink;
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Hint {
+                    text: root.labels.update-confirm-body;
+                    height: 52px;
+                    wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; background: transparent; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Action {
+                        text: root.labels.update-wait-task;
+                        primary: true;
+                        clicked => { root.update-wait(); }
+                    }
+                    Action {
+                        text: root.labels.update-stop-all;
+                        clicked => { root.update-stop(); }
+                    }
+                    Action {
+                        text: root.labels.update-cancel;
+                        quiet: true;
+                        clicked => { root.update-cancel(); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.setup-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: Skin.canvas;
+
+        Rectangle {
+            x: (parent.width - 440px) / 2;
+            y: (parent.height - 320px) / 2;
+            width: 440px;
+            height: 320px;
+            background: Skin.canvas;
+
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                alignment: center;
+                spacing: 16px;
+
+                Text {
+                    text: root.setup-step == 0 ? root.labels.setup-welcome
+                        : root.setup-step == 1 ? root.labels.setup-source
+                        : root.setup-step == 2 ? root.labels.setup-directory
+                        : root.labels.setup-ready;
+                    color: Skin.ink;
+                    font-size: 22px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                Hint {
+                    text: root.setup-step == 0
+                        ? root.labels.setup-welcome-body
+                        : root.setup-step == 1
+                        ? root.labels.setup-source-body
+                        : root.setup-step == 2
+                        ? root.labels.setup-directory-body
+                        : root.labels.setup-ready-body;
+                    height: 42px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+
+                if root.setup-step == 1 : Segmented {
+                    model: [root.labels.managed, root.labels.manual];
+                    current-index <=> root.steamcmd-source;
+                }
+                if root.setup-step == 1 && root.steamcmd-source == 1 : HorizontalLayout {
+                    spacing: 8px;
+                    Field {
+                        text <=> root.manual-steamcmd-path;
+                        placeholder-text: root.labels.manual-path-placeholder;
+                    }
+                    Action { text: root.labels.browse; clicked => { root.pick-steamcmd-file(); } }
+                }
+                if root.setup-step == 2 : HorizontalLayout {
+                    spacing: 8px;
+                    Field {
+                        text <=> root.servers-root;
+                        placeholder-text: root.labels.root-placeholder;
+                    }
+                    Action { text: root.labels.choose; clicked => { root.pick-servers-root(); } }
+                }
+
+                Rectangle { height: 4px; background: transparent; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    if root.setup-step > 0 : Action {
+                        text: root.labels.back;
+                        clicked => { root.setup-back(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                    Action {
+                        text: root.setup-step == 3 ? root.labels.start : root.labels.next;
+                        primary: true;
+                        enabled: root.setup-step == 0
+                            || (root.setup-step == 1 && root.setup-source-valid)
+                            || (root.setup-step == 2 && root.setup-directory-valid)
+                            || root.setup-step == 3;
+                        clicked => {
+                            if (root.setup-step == 3) {
+                                root.setup-finish();
+                            } else {
+                                root.setup-next();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
