@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the Steamserver-Downloader application icon.
 
-The mark follows the product's own visual language (see UI-DESIGN.md): a paper
+The mark follows the product's own visual language: a paper
 tile with ink and one accent colour. It must stay legible at 16 px, so it is
 built from three shapes only — a tile, a chevron and a storage block.
 

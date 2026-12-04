@@ -84,14 +84,11 @@ Release ZIP 冒烟            → 解压后首启正常；关闭后进程存活�
 更新下载集成测试            → 本地 Release API、校验和资产、流式下载与 SHA-256 校验通过
 ```
 
-尚未在真机验收的项目见 [IMPLEMENTATION.md](<IMPLEMENTATION.md>)：真实 SteamCMD 匿名/账号下载、私有 Beta 分支、
-干净 Windows 运行库、Windows 平台中文输入与窗口行为、更新助手完整链路、性能目标。
+尚未在真机验收的项目包括：真实 SteamCMD 匿名/账号下载、私有 Beta 分支、干净 Windows 运行库、
+Windows 平台中文输入与窗口行为、更新助手完整链路和性能目标。
 
 自动更新指向 `sky8791-flash/Steamserver-Downloader`；发布同时包含 Windows EXE 与 SHA-256
 校验资产的 GitHub Release 后即可进行正式更新联调。
-
-代码审查结论与逐项修复记录见 [CODE_REVIEW_PLAN.md](<CODE_REVIEW_PLAN.md>)；
-本轮「打开目录 0xc0000142 / 目录选择 / 版本列」的根因与改动见 [FIX-PLAN.md](<FIX-PLAN.md>)。
 
 ## 运行边界
 
@@ -106,7 +103,6 @@ Release ZIP 冒烟            → 解压后首启正常；关闭后进程存活�
 - `src/credentials.rs`、`updater.rs`、`diagnostics.rs`：平台能力。
 - `src/app.rs`：Slint 事件桥与应用装配；`src/tray.rs`：原生 Windows 托盘窗口与菜单。
 - `examples/download_probe.rs`：复用正式安装链路的匿名 SteamCMD 下载探针。
-- `ui/main.slint`：界面；视觉定稿见 [UI-DESIGN.md](<UI-DESIGN.md>)。
+- `ui/main.slint`：界面与交互布局。
 - `assets/`：应用图标（`app.ico` 由 `build.rs` 编入 EXE，另附 SVG 与各尺寸 PNG）。
 - `scripts/make-icon.py`：图标生成脚本，改设计后重跑即可。
-- 原始需求与验收清单：[design.md](<design.md>)。

@@ -29,21 +29,14 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 try {
     Copy-Item -LiteralPath $exe -Destination (Join-Path $stage "Steamserver-Downloader.exe")
-    foreach ($name in @(
+    $releaseFiles = @(
         "LICENSE.txt",
         "THIRD-PARTY-NOTICES.md",
-        "README.md",
-        "IMPLEMENTATION.md",
-        "CODE_REVIEW_PLAN.md",
-        "FIX-PLAN.md",
-        "design.md",
-        "UI-DESIGN.md"
-    )) {
+        "README.md"
+    )
+    foreach ($name in $releaseFiles) {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $stage
     }
-    $assets = Join-Path $stage "assets"
-    New-Item -ItemType Directory -Force -Path $assets | Out-Null
-    Copy-Item -LiteralPath (Join-Path $root "assets\icon-128.png") -Destination $assets
 
     $hash = (Get-FileHash -LiteralPath (Join-Path $stage "Steamserver-Downloader.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
     $checksum = "$hash  Steamserver-Downloader.exe`r`n"
@@ -52,6 +45,17 @@ try {
         $checksum,
         [System.Text.UTF8Encoding]::new($false)
     )
+
+    $expectedFiles = @("Steamserver-Downloader.exe", "SHA256SUMS.txt") + $releaseFiles
+    $actualFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -File |
+        ForEach-Object {
+            [System.IO.Path]::GetRelativePath($stage, $_.FullName).Replace('\', '/')
+        } | Sort-Object)
+    $unexpectedFiles = @($actualFiles | Where-Object { $_ -notin $expectedFiles })
+    $missingFiles = @($expectedFiles | Where-Object { $_ -notin $actualFiles })
+    if ($unexpectedFiles -or $missingFiles) {
+        throw "Release package content mismatch. Unexpected: $($unexpectedFiles -join ', '); missing: $($missingFiles -join ', ')"
+    }
 
     $zip = Join-Path $dist "$packageName.zip"
     if (Test-Path -LiteralPath $zip) {

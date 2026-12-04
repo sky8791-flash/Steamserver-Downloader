@@ -4,6 +4,25 @@
 /.cargo-home/
 /data/
 /dist/
+
+# 内部项目计划、修复记录和设计草稿只保留在本机
+/CODE_REVIEW_PLAN.md
+/FIX-PLAN.md
+/IMPLEMENTATION.md
+/design.md
+/UI-DESIGN.md
+
+# 常见构建与打包中间产物
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+*.rlib
+*.rmeta
+*.zip
+*.7z
+*.sha256
 metadata.json
 *.tmp
 *.log
