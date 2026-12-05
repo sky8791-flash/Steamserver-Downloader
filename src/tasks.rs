@@ -371,17 +371,22 @@ fn validate_task_path(path: &Path) -> Result<(), TaskValidationError> {
     if path.to_string_lossy().contains('\0') {
         return Err(TaskValidationError::InvalidPath);
     }
+    let mut has_normal_component = false;
     for component in path.components() {
         match component {
-            Component::Prefix(prefix) => {
-                let prefix = prefix.as_os_str().to_string_lossy();
-                if !prefix.starts_with("\\\\?\\") {
+            Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::Disk(_)
+                | std::path::Prefix::VerbatimDisk(_)
+                | std::path::Prefix::UNC(_, _)
+                | std::path::Prefix::VerbatimUNC(_, _) => {}
+                std::path::Prefix::Verbatim(_) | std::path::Prefix::DeviceNS(_) => {
                     return Err(TaskValidationError::InvalidPath);
                 }
-            }
+            },
             Component::RootDir | Component::CurDir => {}
             Component::ParentDir => return Err(TaskValidationError::InvalidPath),
             Component::Normal(part) => {
+                has_normal_component = true;
                 let part = part.to_string_lossy();
                 let trimmed = part.trim_end_matches([' ', '.']);
                 if trimmed.is_empty()
@@ -400,6 +405,9 @@ fn validate_task_path(path: &Path) -> Result<(), TaskValidationError> {
                 }
             }
         }
+    }
+    if !has_normal_component {
+        return Err(TaskValidationError::InvalidPath);
     }
     Ok(())
 }
@@ -1207,6 +1215,34 @@ mod tests {
     }
 
     #[test]
+    fn task_paths_accept_ordinary_windows_absolute_paths() {
+        let ordinary = Task::with_staging_root(
+            "ordinary",
+            740,
+            "Server",
+            TaskKind::Install,
+            PathBuf::from(r"D:\servers\740"),
+            1,
+            PathBuf::from(r"D:\servers\.staging"),
+        );
+        assert_eq!(ordinary.validate(), Ok(()));
+        let temp = TempDir::new();
+        let mut queue = queue(&temp.0.join("tasks.json"));
+        assert_eq!(queue.enqueue(ordinary).unwrap(), "ordinary");
+
+        let unc = Task::with_staging_root(
+            "unc",
+            740,
+            "Server",
+            TaskKind::Install,
+            PathBuf::from(r"\\server\share\servers\740"),
+            1,
+            PathBuf::from(r"\\server\share\servers\.staging"),
+        );
+        assert_eq!(unc.validate(), Ok(()));
+    }
+
+    #[test]
     fn task_paths_reject_roots_devices_and_staging_overlap() {
         for app_id in [0, u32::from(u16::MAX), u32::from(u16::MAX) + 1] {
             assert_eq!(
@@ -1214,7 +1250,13 @@ mod tests {
                 Err(TaskValidationError::InvalidAppId)
             );
         }
-        for path in [r"D:\", r"D:\games\..\escape", r"D:\bad\name", r"D:\NUL"] {
+        for path in [
+            r"D:\",
+            r"D:\games\..\escape",
+            r"D:\bad<name",
+            r"D:\NUL",
+            r"\\.\NUL",
+        ] {
             let mut invalid = task("bad-path", 740);
             invalid.install_dir = PathBuf::from(path);
             assert_eq!(invalid.validate(), Err(TaskValidationError::InvalidPath));

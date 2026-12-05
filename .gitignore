@@ -5,12 +5,8 @@
 /data/
 /dist/
 
-# 内部项目计划、修复记录和设计草稿只保留在本机
-/CODE_REVIEW_PLAN.md
-/FIX-PLAN.md
-/IMPLEMENTATION.md
-/design.md
-/UI-DESIGN.md
+# 内部设计、审查、实施状态和修复记录只保留在本机
+/docs/
 
 # 常见构建与打包中间产物
 *.pdb

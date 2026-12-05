@@ -8,6 +8,9 @@ Windows 绿色便携的 SteamCMD 服务端下载工具。Rust + Slint，GPL-3.0-
   <img src="assets/icon-128.png" width="96" alt="Steamserver-Downloader 图标">
 </p>
 
+内部设计、实施状态和修复记录见 [docs/README.md](docs/README.md)；该目录仅保留在本机，
+不随发布 ZIP 分发。
+
 ## 已实现
 
 - 便携 `data/` 目录、原子设置/任务持久化、损坏文件隔离与恢复。
@@ -22,7 +25,7 @@ Windows 绿色便携的 SteamCMD 服务端下载工具。Rust + Slint，GPL-3.0-
 - 设置改动即时生效并落盘（无「保存设置」按钮）；窗口可自由缩放/最大化，布局跟随。
 - 匿名与账号登录、Beta 分支、Steam Guard，密码/Guard 仅经 stdin 传递。
 - stdout/stderr 增量解析（CR/LF/CRLF、跨包 UTF-8）、结构化进度、20 MiB 滚动日志与脱敏。
-- Windows Job Object 进程树管理、真实退出码、bootstrap exit 7 后继进程跟踪。
+- Windows Job Object 进程树管理、真实退出码、bootstrap exit 7 后继进程快照与整树等待。
 - 暂存安装、ACF 清单校验、`.previous` 保留、配置冲突保护（`.downloader-new`）、恢复 journal。
 - 中断安装在任务页提供“完成切换 / 恢复旧版 / 清理暂存”三个明确动作，不自动猜测。
 - DPAPI 当前用户凭据保存（默认不保存）、中英文与外部语言包、诊断 JSON 导出。
@@ -69,7 +72,7 @@ Cargo 自带的 libcurl 使用 Windows schannel，在本机无法获取 TLS 凭�
 ```text
 cargo check --all-targets   → 0 error, 0 warning
 cargo clippy --all-targets -- -D warnings → 通过
-cargo test --lib            → 146 passed, 0 failed
+cargo test --lib            → 154 passed, 0 failed
 cargo build --release       → target/release/steamserver-downloader.exe
 actionlint 1.7.12            → 通过
 GUI 启动冒烟                → 进程存活，按文档创建 data/{catalog,locales,logs,servers,steamcmd,updates,updater}
@@ -78,17 +81,18 @@ GUI 启动冒烟                → 进程存活，按文档创建 data/{catalog
 收藏筛选                    → App 740 收藏后“收藏”页仅显示该条目并保持星标
 单实例 / 关闭行为           → 第二次启动退出码 0 且窗口数保持 1；关闭后 visible=true、minimized=true
 启动 / 空闲资源             → 3 次实测 633 ms / 45 ms / 47 ms；峰值 Working Set 29.5 MiB
-匿名下载探针                → App 90 进入 SteamCMD 自更新；网络端以 Fatal Error 中止，暂存与空 journal 自动清理
+匿名下载探针                → 2026-12-05 实测 App 90（Half-Life Dedicated Server）完整下载约 906 MB、校验、提交并发布；manifest `StateFlags=4`
 停止进程树                  → 探针触发 stop 后 SteamCMD/探针进程均为 0，暂存目录与空 journal 清理完成
 Release ZIP 冒烟            → 解压后首启正常；关闭后进程存活，visible=true、minimized=true
-更新下载集成测试            → 本地 Release API、校验和资产、流式下载与 SHA-256 校验通过
+更新下载集成测试            → 本地 fixture 与真实 GitHub Release `v0.1.0` 均通过查询、流式下载与 SHA-256 校验
 ```
 
-尚未在真机验收的项目包括：真实 SteamCMD 匿名/账号下载、私有 Beta 分支、干净 Windows 运行库、
-Windows 平台中文输入与窗口行为、更新助手完整链路和性能目标。
+尚未在真机验收的项目包括：SteamCMD 账号登录与 Steam Guard、私有 Beta 分支、干净 Windows
+运行库、Windows 平台中文输入与窗口行为、更新助手完整链路和性能目标。匿名真实下载已完成
+App 90 的下载、校验、提交与发布实测。
 
-自动更新指向 `sky8791-flash/Steamserver-Downloader`；发布同时包含 Windows EXE 与 SHA-256
-校验资产的 GitHub Release 后即可进行正式更新联调。
+自动更新指向 `sky8791-flash/Steamserver-Downloader`。真实 `v0.1.0` Release 的查询、API asset
+下载和 SHA-256 校验已联调；替换 EXE、健康检查与失败回滚仍需在后续版本发布时做升级实测。
 
 ## 运行边界
 
@@ -103,6 +107,8 @@ Windows 平台中文输入与窗口行为、更新助手完整链路和性能目
 - `src/credentials.rs`、`updater.rs`、`diagnostics.rs`：平台能力。
 - `src/app.rs`：Slint 事件桥与应用装配；`src/tray.rs`：原生 Windows 托盘窗口与菜单。
 - `examples/download_probe.rs`：复用正式安装链路的匿名 SteamCMD 下载探针。
+- `examples/update_probe.rs`：复用正式更新器查询、下载并校验真实 GitHub Release。
+- `examples/recover_probe.rs`：对真实中断任务执行与应用相同的恢复动作，便于清理探针产物。
 - `ui/main.slint`：界面与交互布局。
 - `assets/`：应用图标（`app.ico` 由 `build.rs` 编入 EXE，另附 SVG 与各尺寸 PNG）。
 - `scripts/make-icon.py`：图标生成脚本，改设计后重跑即可。

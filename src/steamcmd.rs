@@ -373,6 +373,18 @@ pub fn write_script(options: &RunOptions, _manager: &SteamcmdManager) -> Result<
     })
 }
 
+/// Temporary scripts contain no credentials, but they should not survive a
+/// completed task. Remove only this invocation's unique file, never the shared
+/// task directory that may contain diagnostics or another live run.
+pub fn remove_script(script: &Path) -> Result<()> {
+    match fs::remove_file(script) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to remove SteamCMD script {}", script.display())),
+    }
+}
+
 /// Async entry point for app/services. Events are forwarded through
 /// `EventForwarder`; returned summary includes the actual process exit.
 pub async fn run(
@@ -382,6 +394,24 @@ pub async fn run(
 ) -> Result<ProcessSummary> {
     manager.ensure_ready(false).await?;
     let script = write_script(&options, manager)?;
+    let script_path = script.path.clone();
+    let result = run_with_script(manager, options, events, script).await;
+    let cleanup = remove_script(&script_path);
+    match (result, cleanup) {
+        (Ok(summary), Ok(())) => Ok(summary),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => {
+            Err(error.context("SteamCMD completed but its script was not removed"))
+        }
+    }
+}
+
+async fn run_with_script(
+    manager: &SteamcmdManager,
+    options: RunOptions,
+    events: EventForwarder,
+    script: ScriptSummary,
+) -> Result<ProcessSummary> {
     let arguments = vec!["+runscript".to_string(), script.path.display().to_string()];
     let secrets: Vec<String> = [
         options.password.clone(),
@@ -509,10 +539,18 @@ pub async fn run(
     if let Some(task) = stdin_task {
         task.await.context("SteamCMD stdin task panicked")??;
     }
-    let (status, stopped, timed_out) =
-        wait_output.ok_or_else(|| anyhow!("process wait missing"))??;
-    let exit_code = status.code().unwrap_or(-1);
-    if exit_code == 7 && !stopped && options.bootstrap_successor_pid.is_none() {
+    let outcome = wait_output.ok_or_else(|| anyhow!("process wait missing"))??;
+    let exit_code = outcome.status.code().unwrap_or(-1);
+    // Exit 7 is only a bootstrap handoff when no live process remains in the
+    // Job Object. `wait_with_control` keeps waiting through the successor, so a
+    // download that completed through a fresh SteamCMD is reported with the
+    // successor's real exit code and must not be rejected here.
+    if exit_code == 7
+        && !outcome.stopped
+        && !outcome.timed_out
+        && !outcome.descendants_observed
+        && options.bootstrap_successor_pid.is_none()
+    {
         let detail = bootstrap_failure_detail(&events_collected);
         match detail {
             Some(detail) if !detail.is_empty() => {
@@ -523,7 +561,7 @@ pub async fn run(
     }
     if let Some(pid) = options
         .bootstrap_successor_pid
-        .filter(|_| exit_code == 7 && !stopped)
+        .filter(|_| exit_code == 7 && !outcome.stopped)
     {
         let successor = crate::process::wait_for_external_process(
             pid,
@@ -539,15 +577,24 @@ pub async fn run(
             successor.exit.exit_code == 0 && successor.error_count == 0 && !successor.exit.stopped;
         return Ok(successor);
     }
-    let clean_success = exit_code == 0 && error_count == 0 && !stopped && !timed_out;
+    let bootstrap_handed_off = exit_code == 7
+        && outcome.descendants_observed
+        && outcome.successor_exit_code.is_none_or(|code| code == 0)
+        && !outcome.stopped
+        && !outcome.timed_out;
+    let clean_success = (exit_code == 0 || bootstrap_handed_off)
+        && error_count == 0
+        && !outcome.stopped
+        && !outcome.timed_out;
     Ok(ProcessSummary {
         exit: ProcessExit {
             exit_code,
             bootstrap_exit_code: (exit_code == 7).then_some(7),
-            bootstrap_handed_off: exit_code == 7 && options.bootstrap_successor_pid.is_some(),
-            stopped,
-            timed_out,
+            bootstrap_handed_off,
+            stopped: outcome.stopped,
+            timed_out: outcome.timed_out,
         },
+        successor_exit_code: outcome.successor_exit_code,
         events: events_collected,
         last_progress,
         error_count,
@@ -753,6 +800,10 @@ impl EventForwarder {
             callback(event);
         }
     }
+
+    pub fn has_listener(&self) -> bool {
+        self.callback.is_some()
+    }
 }
 
 /// The callback is a boxed closure, so Debug reports only whether a sink is
@@ -865,5 +916,21 @@ mod tests {
         write_update_marker(&marker, 1234).unwrap();
         assert_eq!(read_update_marker(&marker).unwrap(), Some(1234));
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn temporary_script_cleanup_is_idempotent_and_limited_to_the_script() {
+        let directory =
+            std::env::temp_dir().join(format!("steamcmd-cleanup-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let script = directory.join("commands-one.txt");
+        let keep = directory.join("diagnostics.txt");
+        fs::write(&script, b"quit").unwrap();
+        fs::write(&keep, b"keep").unwrap();
+        remove_script(&script).unwrap();
+        remove_script(&script).unwrap();
+        assert!(!script.exists());
+        assert_eq!(fs::read(&keep).unwrap(), b"keep");
+        fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -107,6 +107,8 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
+    #[serde(default, rename = "url")]
+    pub api_url: Option<String>,
     pub browser_download_url: String,
     pub size: u64,
     #[serde(default)]
@@ -326,7 +328,17 @@ pub async fn download_and_verify(
     let asset = release.windows_exe().ok_or(UpdateError::MissingAsset)?;
     let expected = expected_checksum(client, release, asset).await?;
     let expected = normalize_sha256(&expected)?;
-    let response = client.http.get(&asset.browser_download_url).send().await?;
+    let download_url = asset
+        .api_url
+        .as_deref()
+        .filter(|url| !url.is_empty())
+        .unwrap_or(&asset.browser_download_url);
+    let response = client
+        .http
+        .get(download_url)
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await?;
     if !response.status().is_success() {
         return Err(UpdateError::GitHub {
             status: response.status().as_u16(),
@@ -387,9 +399,15 @@ async fn expected_checksum(
                 checksum_asset.name
             )));
         }
+        let checksum_url = checksum_asset
+            .api_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .unwrap_or(&checksum_asset.browser_download_url);
         let response = client
             .http
-            .get(&checksum_asset.browser_download_url)
+            .get(checksum_url)
+            .header("Accept", "application/octet-stream")
             .send()
             .await?;
         if !response.status().is_success() {
@@ -1455,6 +1473,7 @@ mod tests {
         let mut release: Release = serde_json::from_value(release_json()).unwrap();
         release.assets.push(ReleaseAsset {
             name: "Steamserver-Downloader-helper.exe".into(),
+            api_url: None,
             browser_download_url: "https://example.invalid/helper.exe".into(),
             size: 999,
             digest: None,
@@ -1521,9 +1540,13 @@ mod tests {
         let mut release = release_json();
         release["assets"][0]["browser_download_url"] =
             serde_json::json!(format!("http://{address}/app.exe"));
+        release["assets"][0]["url"] =
+            serde_json::json!(format!("http://{address}/api-asset/app.exe"));
         release["assets"][0]["size"] = serde_json::json!(asset_bytes.len());
         release["assets"][1]["browser_download_url"] =
             serde_json::json!(format!("http://{address}/SHA256SUMS.txt"));
+        release["assets"][1]["url"] =
+            serde_json::json!(format!("http://{address}/api-asset/SHA256SUMS.txt"));
         let release_body = serde_json::to_vec(&release).unwrap();
         let checksum_body =
             format!("{asset_hash}  Steamserver-Downloader-win-x64.exe\r\n").into_bytes();
@@ -1544,9 +1567,9 @@ mod tests {
                     .unwrap();
                 let (content_type, body) = if path.ends_with("/releases/latest") {
                     ("application/json", release_body.clone())
-                } else if path == "/SHA256SUMS.txt" {
+                } else if path == "/api-asset/SHA256SUMS.txt" {
                     ("text/plain", checksum_body.clone())
-                } else if path == "/app.exe" {
+                } else if path == "/api-asset/app.exe" {
                     ("application/octet-stream", served_asset_bytes.clone())
                 } else {
                     panic!("unexpected request path: {path}");
@@ -1583,6 +1606,7 @@ mod tests {
             release: serde_json::from_value(release_json()).unwrap(),
             asset: ReleaseAsset {
                 name: "app.exe".into(),
+                api_url: None,
                 browser_download_url: "https://example.invalid/app.exe".into(),
                 size: new_bytes.len() as u64,
                 digest: None,
@@ -1602,6 +1626,7 @@ mod tests {
             release: serde_json::from_value(release_json()).unwrap(),
             asset: ReleaseAsset {
                 name: "app.exe".into(),
+                api_url: None,
                 browser_download_url: "https://example.invalid/app.exe".into(),
                 size: 3,
                 digest: None,
@@ -1694,6 +1719,7 @@ mod tests {
                 release: serde_json::from_value(release_json()).unwrap(),
                 asset: ReleaseAsset {
                     name: "app.exe".into(),
+                    api_url: None,
                     browser_download_url: "https://example.invalid/app.exe".into(),
                     size: 3,
                     digest: None,

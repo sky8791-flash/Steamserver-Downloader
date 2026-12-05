@@ -383,6 +383,23 @@ impl AppState {
                         });
                     }
                 }
+                // Scripts are a per-run implementation detail. Retire their
+                // containing task directory only after the recovery journal has
+                // successfully moved to a terminal state.
+                let script_dir = task
+                    .log_path
+                    .parent()
+                    .map(|logs| logs.join(format!("script-{}", task.id)));
+                if let Some(script_dir) = script_dir.filter(|path| path.is_dir()) {
+                    if let Err(error) = std::fs::remove_dir_all(&script_dir) {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "failed to remove temporary task directory {}",
+                                script_dir.display()
+                            )
+                        });
+                    }
+                }
                 self.pending_recoveries
                     .retain(|state| state.session_id != recovery.session_id);
                 self.queue

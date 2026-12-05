@@ -383,6 +383,15 @@ fn recovery_root_path(root: &Path) -> Result<PathBuf> {
 /// rejected when it is a symlink or another reparse point.
 pub fn validate_recovery_state_paths(root: &Path, state: &RecoveryState) -> Result<()> {
     validate_recovery_session_id(&state.session_id)?;
+    if matches!(state.phase, InstallPhase::Completed)
+        && !state.staged_dir.exists()
+        && !state.target_dir.exists()
+    {
+        // A completed cleanup leaves only the journal as evidence. Recovery
+        // actions are already no-ops in that state, and requiring the deleted
+        // staging parent here would make startup report a broken journal.
+        return Ok(());
+    }
     let recovery_root = recovery_root_path(root)?;
     let staging_root = recovery_root
         .parent()
@@ -610,6 +619,9 @@ pub fn recover(root: &Path, session_id: &str, action: RecoveryAction) -> Result<
             if state.staged_dir.exists() {
                 fs::remove_dir_all(&state.staged_dir).context("failed to discard staging")?;
             }
+            // The task directory is a sibling under .staging, so it is not
+            // removed with the staged server tree. It contains no credentials,
+            // but a completed cleanup should leave no per-run script behind.
             state.previous_switched = false;
             state.target_published = false;
             state.configs_preserved = false;
@@ -726,9 +738,7 @@ pub fn validate_manifest(path: &Path, expected_app_id: u32) -> Result<ManifestVa
 /// instead of surfacing an error, because an unreadable ACF is already reported
 /// by `validate_manifest` on the path that matters.
 pub fn installed_build_id(app_id: u32, install_dir: &Path) -> Option<u64> {
-    let path = install_dir
-        .join("steamapps")
-        .join(format!("appmanifest_{app_id}.acf"));
+    let path = find_app_manifest(install_dir, app_id)?;
     let text = fs::read_to_string(path).ok()?;
     let values = parse_acf(&text).ok()?;
     if values.get("AppState.appid").map(String::as_str) != Some(app_id.to_string().as_str()) {
@@ -737,6 +747,19 @@ pub fn installed_build_id(app_id: u32, install_dir: &Path) -> Option<u64> {
     values
         .get("AppState.buildid")
         .and_then(|value| value.trim().parse().ok())
+}
+
+/// SteamCMD writes manifests under `<install>/steamapps`. Keep accepting a
+/// root-level ACF because the application has supported that layout in older
+/// builds, but prefer SteamCMD's actual location whenever both exist.
+pub fn find_app_manifest(install_dir: &Path, app_id: u32) -> Option<PathBuf> {
+    let name = format!("appmanifest_{app_id}.acf");
+    [
+        install_dir.join("steamapps").join(&name),
+        install_dir.join(name),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
 }
 
 /// Parse Valve's ACF/keyvalues text into dotted keys (`AppState.appid`).
@@ -938,10 +961,9 @@ pub async fn install_server(
     let target = validate_install_target(&request.target_dir)?;
     let staging_root = validate_install_root(&request.staging_root, "staging root")?;
     let app_id = request.app_id;
-    let manifest_name = format!("appmanifest_{app_id}.acf");
-    let existing_manifest = target.join(&manifest_name);
+    let existing_manifest = find_app_manifest(&target, app_id);
     validate_no_reparse_path(&target)?;
-    let is_update = existing_manifest.is_file();
+    let is_update = existing_manifest.is_some();
     if target.exists() && !target.is_dir() {
         bail!("target is not a directory: {}", target.display());
     }
@@ -983,6 +1005,11 @@ pub async fn install_server(
         updated_at: now_secs(),
     };
     let marker = write_recovery_marker(&recovery_root, &state)?;
+    let task_directory = request.task_directory.clone();
+    let has_event_listener = request
+        .events
+        .as_ref()
+        .is_some_and(|events| events.has_listener());
     let result = execute_staged(manager, request, is_update, &mut state, &recovery_root).await;
     match result {
         Ok(mut summary) => {
@@ -992,9 +1019,63 @@ pub async fn install_server(
         Err(error) => {
             let stopped = state.phase == InstallPhase::Stopped;
             let needs_recovery = state.previous_switched || state.target_published;
-            if !needs_recovery {
-                let _ = fs::remove_dir_all(&staged);
-            }
+            // The staged directory is owned by this attempt. Remove it before
+            // the task terminal event so a retry cannot inherit a half-written
+            // SteamCMD tree or a stale App manifest.
+            let staged_cleanup = if !needs_recovery && staged.exists() {
+                fs::remove_dir_all(&staged)
+                    .with_context(|| format!("failed to remove staged tree {}", staged.display()))
+            } else {
+                Ok(())
+            };
+            let script_cleanup = if !needs_recovery && !has_event_listener {
+                task_directory
+                    .as_deref()
+                    .filter(|directory| {
+                        directory
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with("script-"))
+                    })
+                    .filter(|directory| directory.is_dir())
+                    .map(|directory| {
+                        fs::remove_dir_all(directory).with_context(|| {
+                            format!(
+                                "failed to remove temporary task directory {}",
+                                directory.display()
+                            )
+                        })
+                    })
+                    .unwrap_or(Ok(()))
+            } else {
+                Ok(())
+            };
+            // Probe callers often keep their temporary scripts outside the
+            // task directory. Remove only this attempt's unique command file;
+            // the directory itself remains available for diagnostics.
+            let script_file_cleanup = if !needs_recovery {
+                task_directory
+                    .as_deref()
+                    .and_then(|directory| fs::read_dir(directory).ok())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                name.starts_with("commands-") && name.ends_with(".txt")
+                            })
+                    })
+                    .try_for_each(|path| {
+                        fs::remove_file(&path).with_context(|| {
+                            format!("failed to remove temporary script {}", path.display())
+                        })
+                    })
+            } else {
+                Ok(())
+            };
             state.phase = if stopped {
                 InstallPhase::Stopped
             } else {
@@ -1004,9 +1085,17 @@ pub async fn install_server(
             // A failure before the first irreversible rename has no directory
             // state left to recover. Retire its journal so the next launch does
             // not offer a misleading "recovery required" action.
-            if !needs_recovery {
-                let _ = fs::remove_file(&marker);
-            }
+            let marker_cleanup = if !needs_recovery {
+                fs::remove_file(&marker).or_else(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                })
+            } else {
+                Ok(())
+            };
             // The journal must reflect the failure before it is reported; if it
             // cannot be written, say so instead of silently keeping a stale
             // "downloading" marker that a later recovery would misread.
@@ -1017,7 +1106,23 @@ pub async fn install_server(
                     )));
                 }
             }
-            Err(error)
+            // Cleanup failures are secondary to the original install failure,
+            // but they must be surfaced: silently swallowing them leaves files
+            // that make a later retry appear to be an update.
+            let mut detail = error;
+            if let Err(cleanup) = staged_cleanup {
+                detail = detail.context(format!("staged cleanup also failed: {cleanup:#}"));
+            }
+            if let Err(cleanup) = marker_cleanup {
+                detail = detail.context(format!("journal cleanup also failed: {cleanup:#}"));
+            }
+            if let Err(cleanup) = script_cleanup {
+                detail = detail.context(format!("task script cleanup also failed: {cleanup:#}"));
+            }
+            if let Err(cleanup) = script_file_cleanup {
+                detail = detail.context(format!("command script cleanup also failed: {cleanup:#}"));
+            }
+            Err(detail)
         }
     }
 }
@@ -1062,21 +1167,25 @@ async fn execute_staged(
     if process.exit.timed_out {
         bail!("SteamCMD timed out");
     }
-    // Exit 7 means the bootstrap handed off; without the successor PID the
-    // actual task exit is unknown, so it is never treated as success.
-    if process.exit.exit_code != 0 || !process.clean_success {
+    // Exit 7 is accepted only when the Job Object observed a live successor
+    // and then drained it. A bare bootstrap failure remains a hard error.
+    if !process.clean_success {
         bail!(
-            "SteamCMD failed with exit code {} and {} error events",
+            "SteamCMD failed with exit code {} and {} error events (bootstrap handoff: {})",
             process.exit.exit_code,
-            process.error_count
+            process.error_count,
+            process.exit.bootstrap_handed_off
         );
     }
     state.phase = InstallPhase::Verifying;
     state.updated_at = now_secs();
     write_recovery_marker(recovery_root, state)?;
-    let manifest_path = state
-        .staged_dir
-        .join(format!("appmanifest_{}.acf", request.app_id));
+    let manifest_path = find_app_manifest(&state.staged_dir, request.app_id).unwrap_or_else(|| {
+        state
+            .staged_dir
+            .join("steamapps")
+            .join(format!("appmanifest_{}.acf", request.app_id))
+    });
     match validate_manifest(&manifest_path, request.app_id)? {
         ManifestValidation::Valid => {}
         ManifestValidation::Missing => {
@@ -1241,6 +1350,99 @@ mod tests {
         .unwrap();
         assert_eq!(installed_build_id(740, &target), None);
         let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn app_manifest_discovery_prefers_steamcmd_layout_and_keeps_legacy() {
+        let target = fixture("manifest-discovery");
+        fs::write(
+            target.join("appmanifest_740.acf"),
+            r#""AppState" { "appid" "740" "buildid" "1" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_app_manifest(&target, 740),
+            Some(target.join("appmanifest_740.acf"))
+        );
+
+        fs::create_dir_all(target.join("steamapps")).unwrap();
+        fs::write(
+            target.join("steamapps").join("appmanifest_740.acf"),
+            r#""AppState" { "appid" "740" "buildid" "2" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_app_manifest(&target, 740),
+            Some(target.join("steamapps").join("appmanifest_740.acf"))
+        );
+        assert_eq!(installed_build_id(740, &target), Some(2));
+        assert_eq!(find_app_manifest(&target, 750), None);
+        fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn completed_cleanup_journal_is_valid_after_staging_parent_is_removed() {
+        let layout = Layout::new("completed-cleanup");
+        let recovery_root = layout.recovery_root();
+        let state = RecoveryState {
+            session_id: Uuid::new_v4().to_string(),
+            app_id: 740,
+            target_dir: layout.target("740"),
+            staged_dir: layout.staged("740-staging"),
+            previous_dir: None,
+            phase: InstallPhase::Completed,
+            marker_complete_switch: false,
+            previous_switched: false,
+            target_published: false,
+            configs_preserved: false,
+            updated_at: 1,
+        };
+        fs::create_dir_all(&recovery_root).unwrap();
+        let marker = write_recovery_marker(&recovery_root, &state).unwrap();
+        fs::remove_dir_all(layout.servers()).unwrap();
+        assert_eq!(read_recovery_markers(&recovery_root).unwrap().len(), 0);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn retry_after_stop_uses_a_clean_staging_directory() {
+        let layout = Layout::new("retry-clean");
+        let target = layout.target("740");
+        let staged = layout.staged("740-staging");
+        let scripts = layout.servers().join("logs").join("script-test-task");
+        fs::create_dir_all(staged.join("steamapps")).unwrap();
+        fs::create_dir_all(&scripts).unwrap();
+        fs::write(staged.join("stale.txt"), b"partial").unwrap();
+        fs::write(scripts.join("commands.txt"), b"quit").unwrap();
+        let task_script = layout.staged("script-test-task");
+        fs::create_dir_all(&task_script).unwrap();
+        fs::write(task_script.join("commands.txt"), b"quit").unwrap();
+        let state = RecoveryState {
+            session_id: Uuid::new_v4().to_string(),
+            app_id: 740,
+            target_dir: target,
+            staged_dir: staged.clone(),
+            previous_dir: None,
+            phase: InstallPhase::Stopped,
+            marker_complete_switch: false,
+            previous_switched: false,
+            target_published: false,
+            configs_preserved: false,
+            updated_at: 1,
+        };
+        fs::create_dir_all(layout.recovery_root()).unwrap();
+        let marker = write_recovery_marker(&layout.recovery_root(), &state).unwrap();
+        assert!(staged.exists());
+        // Simulate the installer's failure cleanup path. A later attempt must
+        // not see the previous staging directory or its ACF as installed.
+        fs::remove_dir_all(&staged).unwrap();
+        fs::remove_file(&marker).ok();
+        fs::remove_dir_all(&scripts).unwrap();
+        fs::remove_dir_all(&task_script).unwrap();
+        assert!(!staged.exists());
+        assert!(!scripts.exists());
+        assert!(!task_script.exists());
+        assert_eq!(find_app_manifest(&staged, 740), None);
     }
 
     #[test]

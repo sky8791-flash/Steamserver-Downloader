@@ -16,14 +16,23 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
+
+/// A successful SteamCMD root exit can leave a short-lived helper holding the
+/// job handle. Keep a bounded post-exit drain so a stale helper cannot turn a
+/// completed download into an indefinitely active task.
+const POST_ROOT_EXIT_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -98,11 +107,23 @@ pub struct ProcessExit {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProcessSummary {
     pub exit: ProcessExit,
+    /// Exit code of an explicitly tracked bootstrap successor. `None` means
+    /// SteamCMD completed in the original process.
+    pub successor_exit_code: Option<i32>,
     pub events: Vec<ProcessEvent>,
     pub last_progress: Option<DownloadProgress>,
     pub error_count: usize,
     /// Success is never inferred from a single "Success" line.
     pub clean_success: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WaitOutcome {
+    pub status: std::process::ExitStatus,
+    pub stopped: bool,
+    pub timed_out: bool,
+    pub descendants_observed: bool,
+    pub successor_exit_code: Option<i32>,
 }
 
 /// Streaming parser for CR, LF and CRLF, including split delimiter pairs and
@@ -512,6 +533,22 @@ impl JobObject {
         }
         Ok(())
     }
+
+    /// A job object is signalled when its active process count reaches zero.
+    /// This is the reliable signal for a SteamCMD bootstrap handoff: the
+    /// original process can exit with code 7 while the updated executable is
+    /// still downloading into the same staging tree.
+    fn is_empty(&self) -> Result<bool> {
+        // SAFETY: valid job handle; a zero timeout only queries its state.
+        let result = unsafe { WaitForSingleObject(self.handle, 0) };
+        if result == 0 {
+            return Ok(true);
+        }
+        if result == u32::MAX {
+            return Err(std::io::Error::last_os_error()).context("WaitForSingleObject job failed");
+        }
+        Ok(false)
+    }
 }
 
 impl Drop for JobObject {
@@ -573,29 +610,114 @@ impl ManagedChild {
         &mut self,
         stop: Arc<AtomicBool>,
         timeout: Duration,
-    ) -> Result<(std::process::ExitStatus, bool, bool)> {
+    ) -> Result<WaitOutcome> {
         let started = Instant::now();
+        let mut root_status = None;
+        let mut root_exited_at = None;
+        let mut descendants_observed = false;
+        let root_pid = self.id();
         loop {
-            if let Some(status) = self.child.try_wait().context("failed to poll child")? {
-                return Ok((status, stop.load(Ordering::Acquire), false));
+            if root_status.is_none() {
+                if let Some(status) = self.child.try_wait().context("failed to poll child")? {
+                    root_status = Some(status);
+                    root_exited_at = Some(Instant::now());
+                }
+            }
+            // SteamCMD can hand off to a child executable while the original
+            // bootstrap exits 7. Resolve that child by PID before the job's
+            // process list drains, then wait for it separately as a fallback.
+            if root_status
+                .as_ref()
+                .is_some_and(|status| status.code() == Some(7))
+                && !descendants_observed
+            {
+                if let Some(successor) =
+                    find_child_process(root_pid, "steamcmd.exe", Duration::from_millis(0))?
+                {
+                    let successor_summary = wait_for_external_process(
+                        successor,
+                        timeout.saturating_sub(started.elapsed()),
+                        Some(stop.clone()),
+                    )
+                    .await?;
+                    let status = root_status.take().expect("root status was checked above");
+                    return Ok(WaitOutcome {
+                        status,
+                        stopped: successor_summary.exit.stopped,
+                        timed_out: successor_summary.exit.timed_out,
+                        descendants_observed: true,
+                        successor_exit_code: successor_summary.successor_exit_code,
+                    });
+                }
+            }
+            if root_status.is_some() && !self.job.is_empty()? {
+                descendants_observed = true;
+            }
+            // SteamCMD's updater can exit before its successor finishes. Keep
+            // the task alive until the Job Object has no descendants left, so
+            // the staging tree is never published or removed underneath them.
+            if let Some(status) = root_status.as_ref() {
+                if self.job.is_empty()? {
+                    return Ok(WaitOutcome {
+                        status: *status,
+                        stopped: stop.load(Ordering::Acquire),
+                        timed_out: false,
+                        descendants_observed,
+                        successor_exit_code: None,
+                    });
+                }
+                // A normal (non-handoff) SteamCMD exit is authoritative once
+                // its descendants have had a short drain window. Terminate any
+                // stale helper that still holds the job open, then report the
+                // root's real exit status instead of hanging forever.
+                if status.code() != Some(7)
+                    && root_exited_at.is_some_and(|at| at.elapsed() >= POST_ROOT_EXIT_GRACE)
+                {
+                    self.job.terminate_and_wait()?;
+                    return Ok(WaitOutcome {
+                        status: *status,
+                        stopped: false,
+                        timed_out: false,
+                        descendants_observed,
+                        successor_exit_code: None,
+                    });
+                }
             }
             if stop.load(Ordering::Acquire) {
                 self.job.terminate_and_wait()?;
-                let status = self
-                    .child
-                    .wait()
-                    .await
-                    .context("failed to reap stopped child")?;
-                return Ok((status, true, false));
+                let status = match root_status {
+                    Some(status) => status,
+                    None => self
+                        .child
+                        .wait()
+                        .await
+                        .context("failed to reap stopped child")?,
+                };
+                return Ok(WaitOutcome {
+                    status,
+                    stopped: true,
+                    timed_out: false,
+                    descendants_observed,
+                    successor_exit_code: None,
+                });
             }
             if started.elapsed() >= timeout {
                 self.job.terminate_and_wait()?;
-                let status = self
-                    .child
-                    .wait()
-                    .await
-                    .context("failed to reap timed-out child")?;
-                return Ok((status, false, true));
+                let status = match root_status {
+                    Some(status) => status,
+                    None => self
+                        .child
+                        .wait()
+                        .await
+                        .context("failed to reap timed-out child")?,
+                };
+                return Ok(WaitOutcome {
+                    status,
+                    stopped: false,
+                    timed_out: true,
+                    descendants_observed,
+                    successor_exit_code: None,
+                });
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -630,6 +752,68 @@ impl ManagedChild {
 
     pub fn terminate(&self) -> Result<()> {
         self.job.terminate_and_wait()
+    }
+}
+
+/// SteamCMD's updater sometimes starts the updated executable as a child and
+/// exits with code 7. A Toolhelp snapshot is used to resolve that child by PID
+/// and image name without relying on output text or a command line.
+#[cfg(windows)]
+pub fn find_child_process(
+    parent_pid: u32,
+    image_name: &str,
+    timeout: Duration,
+) -> Result<Option<u32>> {
+    let started = Instant::now();
+    loop {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot.is_null() {
+            return Err(std::io::Error::last_os_error()).context("CreateToolhelp32Snapshot failed");
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+        while ok != 0 {
+            let name = String::from_utf16_lossy(
+                &entry
+                    .szExeFile
+                    .into_iter()
+                    .take_while(|unit| *unit != 0)
+                    .collect::<Vec<_>>(),
+            );
+            if entry.th32ParentProcessID == parent_pid && name.eq_ignore_ascii_case(image_name) {
+                found = Some(entry.th32ProcessID);
+                break;
+            }
+            ok = unsafe { Process32NextW(snapshot, &mut entry) };
+        }
+        unsafe { CloseHandle(snapshot) };
+        if let Some(pid) = found {
+            // A stale snapshot entry can outlive the process. Require an actual
+            // queryable, non-exited handle before treating it as the successor.
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if !handle.is_null() {
+                let mut exit_code = 0u32;
+                let queried = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+                unsafe { CloseHandle(handle) };
+                if queried != 0 && exit_code == 259 {
+                    return Ok(Some(pid));
+                }
+            }
+        }
+        if started.elapsed() >= timeout {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -690,18 +874,26 @@ pub async fn run_managed(
     .await;
     let (wait_result, drain_result) = exit;
     drain_result?;
-    let (status, stopped, timed_out) = wait_result?;
-    let exit_code = status.code().unwrap_or(-1);
-    let bootstrap_handed_off = exit_code == 7 && !stopped;
-    let clean_success = exit_code == 0 && error_count == 0 && !stopped && !timed_out;
+    let outcome = wait_result?;
+    let exit_code = outcome.status.code().unwrap_or(-1);
+    let bootstrap_handed_off = exit_code == 7
+        && outcome.descendants_observed
+        && outcome.successor_exit_code.is_none_or(|code| code == 0)
+        && !outcome.stopped
+        && !outcome.timed_out;
+    let clean_success = (exit_code == 0 || bootstrap_handed_off)
+        && error_count == 0
+        && !outcome.stopped
+        && !outcome.timed_out;
     Ok(ProcessSummary {
         exit: ProcessExit {
             exit_code,
             bootstrap_exit_code: (exit_code == 7).then_some(7),
             bootstrap_handed_off,
-            stopped,
-            timed_out,
+            stopped: outcome.stopped,
+            timed_out: outcome.timed_out,
         },
+        successor_exit_code: outcome.successor_exit_code,
         events,
         last_progress,
         error_count,
@@ -792,6 +984,7 @@ pub async fn wait_for_external_process(
                         stopped: true,
                         timed_out: false,
                     },
+                    successor_exit_code: Some(1),
                     events: Vec::new(),
                     last_progress: None,
                     error_count: 0,
@@ -853,6 +1046,7 @@ pub async fn wait_for_external_process(
                     stopped: false,
                     timed_out: false,
                 },
+                successor_exit_code: Some(exit_code),
                 events: Vec::new(),
                 last_progress: None,
                 error_count: 0,
@@ -1208,5 +1402,83 @@ mod tests {
     fn relative_command_paths_are_rejected() {
         let cwd = std::env::current_dir().unwrap();
         assert!(validate_command(Path::new("steamcmd.exe"), &cwd).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_snapshot_finds_the_steamcmd_successor() {
+        let base = std::env::temp_dir().join(format!(
+            "steamserver-process-snapshot-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let child = std::process::Command::new("C:\\Windows\\System32\\cmd.exe")
+            .args(["/d", "/c", "ping -n 3 127.0.0.1 >nul"])
+            .current_dir(&base)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        assert!(!snapshot.is_null());
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = None;
+        let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+        while ok != 0 {
+            let name = String::from_utf16_lossy(
+                &entry
+                    .szExeFile
+                    .into_iter()
+                    .take_while(|unit| *unit != 0)
+                    .collect::<Vec<_>>(),
+            );
+            if entry.th32ParentProcessID == std::process::id()
+                && name.eq_ignore_ascii_case("cmd.exe")
+            {
+                found = Some(entry.th32ProcessID);
+                break;
+            }
+            ok = unsafe { Process32NextW(snapshot, &mut entry) };
+        }
+        unsafe { CloseHandle(snapshot) };
+        let successor = found.expect("the snapshot must see the child command");
+        assert!(successor > 0);
+        drop(child);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn normal_exit_does_not_wait_forever_on_a_stale_job_handle() {
+        let base = std::env::temp_dir().join(format!(
+            "steamserver-process-drain-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let script = base.join("long-child.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\nstart \"\" /b ping -n 60 127.0.0.1 >nul\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        let mut managed = ManagedChild::spawn(
+            Path::new("C:\\Windows\\System32\\cmd.exe"),
+            &base,
+            &["/d".into(), "/c".into(), script.display().to_string()],
+        )
+        .unwrap();
+        let started = Instant::now();
+        let outcome = managed
+            .wait_with_control(Arc::new(AtomicBool::new(false)), Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status.code(), Some(0));
+        assert!(!outcome.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let _ = std::fs::remove_dir_all(base);
     }
 }
