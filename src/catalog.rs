@@ -24,7 +24,7 @@ pub const VERSION_TTL_SECONDS: u64 = 6 * 60 * 60;
 /// catalog from an older generation (or one written before a seed fix) must be
 /// replaced, otherwise a corrected seed list would never reach an existing
 /// installation. Bumping this constant is what publishes a new list.
-pub const FEATURED_REVISION: u32 = 2;
+pub const FEATURED_REVISION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -708,11 +708,11 @@ pub enum CatalogError {
 /// currently permits anonymous downloads or has verified a given build.
 ///
 /// Every App ID and official name below was checked against the public app-info
-/// mirror (see `steamapi`) on 2026-12-04; the previous seed list contained
-/// several mismatches (for example App 232250 was labelled Left 4 Dead 2 while it
-/// is Team Fortress 2, and App 403055 does not exist at all). Entries whose App ID
-/// resolves to a game rather than a dedicated-server tool are labelled "含服务端"
-/// in the note because that is how their servers are installed.
+/// mirror (see `steamapi`) on 2026-12-05. A separate dedicated-server App is
+/// preferred whenever one exists. A few entries intentionally remain Game apps:
+/// App 258550 is Rust's server App, App 427520 ships Factorio's server, and App
+/// 686810 is the Hell Let Loose installation used by its server. The notes call
+/// out those game-body layouts so they are not mistaken for missing server IDs.
 fn builtin_featured() -> Vec<CatalogEntry> {
     // (App ID, official name, localized label, category, note)
     const SEEDS: &[(u32, &str, &str, &str, Option<&str>)] = &[
@@ -780,11 +780,11 @@ fn builtin_featured() -> Vec<CatalogEntry> {
             None,
         ),
         (
-            581320,
-            "Insurgency: Sandstorm",
-            "叛乱：沙漠风暴",
+            581330,
+            "Insurgency: Sandstorm Dedicated Server",
+            "叛乱：沙漠风暴 专用服务器",
             "射击",
-            Some("该条目为游戏本体，服务端文件随之安装。"),
+            None,
         ),
         (
             232130,
@@ -881,11 +881,11 @@ fn builtin_featured() -> Vec<CatalogEntry> {
         ),
         (3792580, "SCUM Server", "SCUM 服务器", "生存", None),
         (
-            108600,
-            "Project Zomboid",
-            "僵尸毁灭工程",
+            380870,
+            "Project Zomboid Dedicated Server",
+            "僵尸毁灭工程 专用服务器",
             "生存",
-            Some("该条目为游戏本体，服务端文件随之安装。"),
+            None,
         ),
         (
             343050,
@@ -999,7 +999,13 @@ fn builtin_featured() -> Vec<CatalogEntry> {
             "生存",
             None,
         ),
-        (834910, "ATLAS", "阿特拉斯 专用服务器", "生存", None),
+        (
+            1006030,
+            "ATLAS Dedicated Server",
+            "阿特拉斯 专用服务器",
+            "生存",
+            None,
+        ),
         (
             412680,
             "The Isle Dedicated Server",
@@ -1015,11 +1021,11 @@ fn builtin_featured() -> Vec<CatalogEntry> {
             None,
         ),
         (
-            602960,
-            "Barotrauma",
-            "潜渊症",
+            1026340,
+            "Barotrauma Dedicated Server",
+            "潜渊症 专用服务器",
             "合作",
-            Some("该条目为游戏本体，服务端文件随之安装。"),
+            None,
         ),
     ];
     // Extra search terms per App ID: abbreviations, English community names and
@@ -1034,7 +1040,7 @@ fn builtin_featured() -> Vec<CatalogEntry> {
         (4020, "gmod,garrys mod,盖瑞"),
         (1110390, "unturned,未转变者"),
         (237410, "insurgency,叛乱"),
-        (581320, "sandstorm,沙漠风暴,叛乱沙漠风暴"),
+        (581330, "sandstorm,沙漠风暴,叛乱沙漠风暴"),
         (232130, "kf2,killing floor,杀戮空间"),
         (418480, "rs2,rising storm,风起云涌"),
         (686810, "hll,hell let loose,人间地狱"),
@@ -1051,7 +1057,7 @@ fn builtin_featured() -> Vec<CatalogEntry> {
         (2430930, "asa,ark ascended,方舟生存飞升"),
         (443030, "conan,conan exiles,柯南"),
         (3792580, "scum"),
-        (108600, "pz,project zomboid,僵尸毁灭工程"),
+        (380870, "pz,project zomboid,僵尸毁灭工程"),
         (343050, "dst,dont starve together,饥荒联机,饥荒"),
         (896660, "valheim,英灵神殿"),
         (556450, "the forest,森林"),
@@ -1068,10 +1074,10 @@ fn builtin_featured() -> Vec<CatalogEntry> {
         (1963720, "core keeper,地心护核者"),
         (2089300, "icarus,伊卡洛斯"),
         (3017310, "soulmask,灵魂面甲"),
-        (834910, "atlas,阿特拉斯"),
+        (1006030, "atlas,阿特拉斯"),
         (412680, "the isle,岛屿"),
         (302550, "assetto corsa,ac,神力科莎"),
-        (602960, "barotrauma,潜渊症"),
+        (1026340, "barotrauma,潜渊症"),
     ];
     SEEDS
         .iter()
@@ -1425,6 +1431,49 @@ mod tests {
         }
         for query in ["dst", "饥荒", "dont starve"] {
             assert!(hits(query).contains(&343050), "query {query:?} missed DST");
+        }
+        for (app_id, queries) in [
+            (1026340, &["barotrauma", "潜渊症"][..]),
+            (380870, &["pz", "project zomboid", "僵尸毁灭工程"][..]),
+            (581330, &["sandstorm", "叛乱沙漠风暴"][..]),
+            (1006030, &["atlas", "阿特拉斯"][..]),
+        ] {
+            for query in queries {
+                assert!(
+                    hits(query).contains(&app_id),
+                    "query {query:?} missed server App {app_id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn server_seed_fixes_use_dedicated_apps_and_keep_game_body_special_cases() {
+        let catalog = Catalog::offline();
+        let ids = catalog
+            .featured()
+            .iter()
+            .map(|entry| entry.app_id)
+            .collect::<BTreeSet<_>>();
+
+        // These games have separate anonymous SteamCMD server Apps.
+        for (server, game) in [
+            (1026340, 602960),
+            (380870, 108600),
+            (581330, 581320),
+            (1006030, 834910),
+        ] {
+            assert!(ids.contains(&server), "missing server App {server}");
+            assert!(!ids.contains(&game), "game App {game} is still seeded");
+        }
+
+        // Rust and Factorio expose their server through the game App; Hell Let
+        // Loose has no separate publicly downloadable SteamCMD server App.
+        for app_id in [258550, 427520, 686810] {
+            assert!(
+                ids.contains(&app_id),
+                "special-case App {app_id} was removed"
+            );
         }
     }
 
