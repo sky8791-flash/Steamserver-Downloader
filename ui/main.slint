@@ -547,6 +547,7 @@ component RecoveryChoice inherits Rectangle {
 
     callback picked;
     callback hovered;
+    callback hover-changed(bool);
 
     height: 62px;
     border-radius: 5px;
@@ -642,7 +643,7 @@ component RecoveryChoice inherits Rectangle {
 
     // 悬停说明用状态变化驱动，不依赖 pointer-event 的 move 事件。
     changed hovering => {
-        if (self.hovering) { root.hovered(); }
+        root.hover-changed(self.hovering);
     }
 
     touch := TouchArea {
@@ -730,6 +731,7 @@ export component MainWindow inherits Window {
     in-out property <string> recovery-task-name;
     in-out property <string> recovery-task-dir;
     in-out property <int> recovery-choice: -1;
+    in-out property <int> recovery-recommended-index: -1;
     in-out property <bool> recovery-can-complete: false;
     in-out property <bool> recovery-can-restore: false;
     in-out property <bool> recovery-can-discard: false;
@@ -1844,7 +1846,7 @@ export component MainWindow inherits Window {
                     detail: root.labels.recovery-complete-detail;
                     unavailable-text: root.labels.recovery-unavailable-complete;
                     available: root.recovery-can-complete;
-                    recommended: root.recovery-choice == 0;
+                    recommended: root.recovery-recommended-index == 0;
                     recommended-label: root.labels.recovery-recommended;
                     selected: root.recovery-choice == 0;
                     picked => {
@@ -1854,6 +1856,9 @@ export component MainWindow inherits Window {
                     hovered => {
                         root.recovery-hover-choice = 0;
                     }
+                    hover-changed(hovered) => {
+                        root.recovery-hover-choice = hovered ? 0 : -1;
+                    }
                 }
                 RecoveryChoice {
                     title: root.labels.restore-previous;
@@ -1861,7 +1866,7 @@ export component MainWindow inherits Window {
                     detail: root.labels.recovery-restore-detail;
                     unavailable-text: root.labels.recovery-unavailable-restore;
                     available: root.recovery-can-restore;
-                    recommended: root.recovery-choice == 1;
+                    recommended: root.recovery-recommended-index == 1;
                     recommended-label: root.labels.recovery-recommended;
                     selected: root.recovery-choice == 1;
                     picked => {
@@ -1871,6 +1876,9 @@ export component MainWindow inherits Window {
                     hovered => {
                         root.recovery-hover-choice = 1;
                     }
+                    hover-changed(hovered) => {
+                        root.recovery-hover-choice = hovered ? 1 : -1;
+                    }
                 }
                 RecoveryChoice {
                     title: root.labels.discard-staging;
@@ -1878,7 +1886,7 @@ export component MainWindow inherits Window {
                     detail: root.labels.recovery-discard-detail;
                     unavailable-text: root.labels.recovery-unavailable-discard;
                     available: root.recovery-can-discard;
-                    recommended: root.recovery-choice == 2;
+                    recommended: root.recovery-recommended-index == 2;
                     recommended-label: root.labels.recovery-recommended;
                     selected: root.recovery-choice == 2;
                     picked => {
@@ -1887,6 +1895,9 @@ export component MainWindow inherits Window {
                     }
                     hovered => {
                         root.recovery-hover-choice = 2;
+                    }
+                    hover-changed(hovered) => {
+                        root.recovery-hover-choice = hovered ? 2 : -1;
                     }
                 }
 
@@ -1904,12 +1915,12 @@ export component MainWindow inherits Window {
                         text: (root.recovery-can-complete
                             || root.recovery-can-restore
                             || root.recovery-can-discard) ? (
-                                root.recovery-choice == 0 ? root.labels.recovery-complete-detail
-                                : root.recovery-choice == 1 ? root.labels.recovery-restore-detail
-                                : root.recovery-choice == 2 ? root.labels.recovery-discard-detail
-                                : root.recovery-hover-choice == 0 ? root.labels.recovery-complete-detail
+                                root.recovery-hover-choice == 0 ? root.labels.recovery-complete-detail
                                 : root.recovery-hover-choice == 1 ? root.labels.recovery-restore-detail
                                 : root.recovery-hover-choice == 2 ? root.labels.recovery-discard-detail
+                                : root.recovery-choice == 0 ? root.labels.recovery-complete-detail
+                                : root.recovery-choice == 1 ? root.labels.recovery-restore-detail
+                                : root.recovery-choice == 2 ? root.labels.recovery-discard-detail
                                 : root.labels.recovery-choose-hint
                             ) : root.labels.recovery-none-available;
                         color: Skin.ink-2;

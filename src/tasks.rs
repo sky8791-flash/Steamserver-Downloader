@@ -726,6 +726,15 @@ impl TaskQueue {
         if self.snapshot.tasks[index].status.is_active() {
             return Err(QueueError::ActiveTaskCannotBeRemoved(id.to_string()));
         }
+        if self.snapshot.tasks[index].recovery_required
+            || self
+                .snapshot
+                .interrupted_ids
+                .iter()
+                .any(|task_id| task_id == id)
+        {
+            return Err(QueueError::RecoveryRequired(id.to_string()));
+        }
         let before = self.snapshot.clone();
         let removed = self.snapshot.tasks.remove(index);
         self.persist_or_rollback(|this| this.snapshot = before)?;
@@ -800,7 +809,10 @@ impl TaskQueue {
     /// Clear the recovery gate after the installer has applied an explicit
     /// action and move the task to the status that matches that action.
     pub fn mark_recovery_resolved(&mut self, id: &str, next: TaskStatus) -> Result<(), QueueError> {
-        if !next.is_terminal() {
+        if !matches!(
+            next,
+            TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Stopped
+        ) {
             return Err(QueueError::InvalidRecoveryStatus(next));
         }
         let index = self
@@ -818,7 +830,6 @@ impl TaskQueue {
             TaskStatus::Completed => "completed".into(),
             TaskStatus::Failed => "failed".into(),
             TaskStatus::Stopped => "stopped".into(),
-            TaskStatus::Interrupted => "interrupted".into(),
             _ => unreachable!("validated as terminal"),
         };
         task.progress.percent = (next == TaskStatus::Completed).then_some(100.0);
@@ -871,7 +882,7 @@ pub enum QueueError {
     ActiveTaskCannotBeRemoved(String),
     #[error("task {0} is not retryable")]
     TaskNotRetryable(String),
-    #[error("recovery resolution requires a terminal status, got {0:?}")]
+    #[error("recovery resolution requires completed, failed or stopped, got {0:?}")]
     InvalidRecoveryStatus(TaskStatus),
     #[error("task {0} requires recovery before retry")]
     RecoveryRequired(String),
@@ -1093,6 +1104,21 @@ mod tests {
     }
 
     #[test]
+    fn recovery_gated_task_cannot_be_removed() {
+        let temp = TempDir::new();
+        let path = temp.0.join("tasks.json");
+        let mut queue = queue(&path);
+        queue.enqueue(task("a", 740)).unwrap();
+        queue.start_next(20).unwrap();
+        let mut loaded = TaskQueue::load(&path).unwrap();
+        assert!(loaded.snapshot().find("a").unwrap().recovery_required);
+        assert!(matches!(
+            loaded.remove_task("a"),
+            Err(QueueError::RecoveryRequired(_))
+        ));
+    }
+
+    #[test]
     fn retry_preserves_task_and_clears_failure_state() {
         let temp = TempDir::new();
         let mut queue = queue(&temp.0.join("tasks.json"));
@@ -1138,6 +1164,18 @@ mod tests {
             .unwrap();
         assert!(!loaded.snapshot().find("a").unwrap().recovery_required);
         assert!(loaded.interrupted_ids().is_empty());
+    }
+
+    #[test]
+    fn recovery_resolution_rejects_interrupted_status() {
+        let temp = TempDir::new();
+        let mut queue = queue(&temp.0.join("tasks.json"));
+        queue.enqueue(task("a", 740)).unwrap();
+        queue.start_next(20).unwrap();
+        assert!(matches!(
+            queue.mark_recovery_resolved("a", TaskStatus::Interrupted),
+            Err(QueueError::InvalidRecoveryStatus(TaskStatus::Interrupted))
+        ));
     }
 
     #[test]

@@ -52,6 +52,8 @@ Windows 绿色便携的 SteamCMD 服务端下载工具。Rust + Slint，GPL-3.0-
   “应用新版本 / 回退到更新前 / 清理暂存”；每个选项写明后果、鼠标悬停显示详细说明，推荐项带标记，
   不可用的选项置灰并说明原因，不自动猜测。执行后弹出结果提示，并按动作把任务标记为
   完成或停止，清除恢复标记后刷新队列。
+- 恢复 journal 生命周期闭环：成功安装后立即退役 journal；启动时只保留队列仍门闩的记录；
+  恢复动作先写队列再删 journal，队列写失败时保留 journal 供重试；推荐标签与悬停说明互不干扰。
 - DPAPI 当前用户凭据保存（默认不保存）、中英文与外部语言包、诊断 JSON 导出。
 - 网络代理可分别用于版本元数据、SteamCMD 下载和程序更新；更新通道支持稳定版 / 预览版，
   设置页可直接测试代理，下载期间显示检查、下载、校验状态与字节进度。
@@ -99,7 +101,7 @@ cargo build --locked --release
 
 `cargo test --locked` 在已按 `build.ps1` 设置 `CARGO_HOME=.cargo-home`、
 `CARGO_PROFILE_DEV_DEBUG=0` 并加载 Visual Studio amd64 环境时，本机实测
-154 passed / 0 failed；直接运行可能因 `cl.exe D8050` 失败。普通依赖下载也可能遇到
+161 passed / 0 failed；直接运行可能因 `cl.exe D8050` 失败。普通依赖下载也可能遇到
 Cargo 自带 libcurl 的 schannel 凭证问题，依赖已通过 `scripts/bootstrap-dependencies.ps1`
 固化到 `.cargo-home`，上述命令均使用离线依赖。
 
@@ -117,10 +119,12 @@ Cargo 自带的 libcurl 使用 Windows schannel，在本机无法获取 TLS 凭�
 ```text
 cargo check --all-targets   → 0 error, 0 warning
 cargo clippy --all-targets -- -D warnings → 通过
-cargo test --locked --offline → 154 passed, 0 failed（CARGO_PROFILE_DEV_DEBUG=0）
+cargo test --locked --offline → 161 passed, 0 failed（CARGO_PROFILE_DEV_DEBUG=0）
 cargo build --locked --offline --release → target/release/steamserver-downloader.exe
 actionlint 1.7.12            → 通过
 GUI 启动冒烟                → 进程存活，按文档创建 data/{catalog,locales,logs,servers,steamcmd,updates,updater}
+恢复面板真实窗口            → 推荐标签、悬停说明与离开复位正常；取消后 settings/tasks/journal 哈希不变
+已结束任务移除              → 任务行显示「移除」，点击后 tasks.json 任务数 1 → 0
 版本扫描冒烟                → 47 条精选条目全部取到 public build id 并落盘 catalog.json
 首启 / 英文界面             → 隔离 data 目录实测，四步向导与中英文主界面渲染正常
 收藏筛选                    → App 740 收藏后“收藏”页仅显示该条目并保持星标

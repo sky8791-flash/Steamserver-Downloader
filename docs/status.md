@@ -7,32 +7,33 @@
 
 ## 当前结论
 
-- 代码层面：阶段一至阶段四的实现项已完成；本地检查、Clippy、全量测试和 Release 构建
-  均通过（证据见下方“验证证据”）。
+- 代码层面：阶段一至阶段四的实现项已完成；本轮又补上恢复 journal 生命周期、恢复动作可用性、
+  任务门闩和确认面板交互的修复。本地检查、Clippy、全量测试和 Release 构建均通过
+  （证据见下方“验证证据”）。
 - 真机层面：匿名下载、停止进程树、本机启动/空闲资源、首启/语言切换、单实例、收藏、
-  关闭最小化的旧实现与 Release ZIP 首启、真实 Release 资产查询/下载/校验已有实测证据；
-  新的 `×` 确认弹窗仍需 GUI 复验。
+  旧关闭最小化、Release ZIP 首启、真实 Release 资产查询/下载/校验已有实测证据；本轮还用真实窗口
+  验证了恢复面板推荐标签、悬停说明与取消不改盘，以及已结束任务的移除。
+  新的 `×` 确认弹窗与恢复完成弹窗仍需 GUI 复验。
 - 未完成：账号登录与 Steam Guard、私有 Beta 密码、真实更新链路、干净 Windows 运行库、
-  中文输入法人工输入、1 万行日志交互、普通桌面会话托盘菜单点击。这些项目不以“代码已写”
+  中文输入法人工输入、1 万行日志交互、普通桌面会话托盘菜单点击，以及两项专项单测
+  （启动过滤 Completed journal、恢复队列写失败时保留 journal）。这些项目不以“代码已写”
   或“单元测试通过”代替真机验收。
 
 ## 本次复核
 
-本轮以当前源码、仓库实测证据和现有修复记录为准，没有补造截图、外部测试结果或
-真机验收结论。先从源码确认文档中尚未闭环的项：
+本轮从代码审阅出发修复了 7 项问题，并补了 4 个回归测试：
 
-- `src/process.rs` 与 `src/steamcmd.rs` 已实现三类受控提示的分类、stdin 回复与失败路径，
-  对应单测通过；没有真实 Steam 账号、Steam Guard 或私有 Beta 分支可供交互，不能写成真机验收。
-- `src/updater.rs` 与 `src/main.rs` 已实现 helper CLI、ready marker、稳定窗口、成功提交与
-  失败回滚；本地 fixture 单测通过，`target/acceptance-update/updater/update-session.json`
-  保留了 2026-12-06 的失败回滚实测，成功分支仍缺真实版本升级。
+- 恢复 journal：成功安装立即退役；启动时只保留队列仍门闩的 Completed journal；
+  `Command::Recover` 先写队列再删 journal，删除失败只告警。
+- 恢复动作：`available_actions()` 与 `recover()` 的真实前置条件对齐；会话 id 先校验再拼路径；
+  新增不可发布目标的提前失败。
+- 任务门闩：`remove_task()` 拒绝 active / recovery-gated 任务；`mark_recovery_resolved()` 只接受
+  Completed / Failed / Stopped。
+- 确认面板：推荐标签改用独立索引；悬停说明优先于预选项，离开后复位；状态栏文案改走 i18n。
+- 文档同步：更新 `architecture.md`、`ui-design.md`、`fix-history.md`、`docs/README.md`、本文档和
+  根目录 `README.md`。
 
-- `docs/architecture.md`：补充 stdin 交互的代码/真机区分和运行库导入表证据，保留已实现基线。
-- `README.md`：更新本机验证命令、失败回滚证据和运行库说明，保留未验收项目的明确边界。
-- 本文档：更新本次复核范围、验证命令前提、失败回滚证据与运行库真机待办。
-
-本次复核只修改文档，没有改动 `src/`、`ui/`、`Cargo.toml`、`Cargo.lock` 或 CI 配置；
-下面的验证命令是只读复核，不产生新的发布包或截图。
+本轮没有补造截图、外部测试结果或真机验收结论；仍未验收的项目保持 `[ ]` 并注明缺口。
 
 ## 阶段一：工程与核心模型
 
@@ -78,6 +79,12 @@
 - [x] 恢复动作可用性按磁盘状态判定（`RecoveryState::available_actions`）：面板不再提供
       journal 已无法执行的选项，推荐项在自身前提消失时回退到仍可执行的动作。
 - [x] 失败发生在首次不可逆切换前时清理无意义 journal，避免下次启动误报恢复项。
+- [x] 审查修复：成功安装后立即退役 Completed journal；启动时只保留队列仍门闩的记录，
+      避免已完成安装被误判为需要恢复；journal 路径先校验会话 id 再生成。
+- [x] 审查修复：`Command::Recover` 改为先持久化队列再删 journal；删除失败只告警，
+      队列写失败时保留 journal，操作员可重试而不是卡在恢复门闩里。
+- [x] 审查修复：`available_actions().complete_switch` 与 `recover()` 的真实发布前置条件一致，
+      目标已存在且无法挪到 `.previous`、或暂存消失时不再提供无法执行的动作。
 - [x] 审查修复：安装根路径校验误把“当前路径”当文件系统根，导致暂存目录全部被拒绝；已修正并补回归测试。
 - [x] 审查修复：真实中文 SteamCMD 输出的 `[xx%] 正在下载更新 (已下载 …，共 … KB)` 不能命中英文进度正则；新增本地化进度、状态与错误解析。
 - [x] 下载状态带按进度采样估算实时速度，并在本地化数据指标中显示。
@@ -102,6 +109,11 @@
 - [x] 审查修复：可访问性激活只保留一条路径，键盘/读屏不再重复触发。
 - [x] 关闭窗口改为 `KeepWindowShown` + 确认面板；界面不再显示独立退出按钮，托盘菜单仍可退出。
 - [x] 主界面文案统一通过 `UiText` 绑定 i18n；中英文切换会同步目录名称、版本状态和操作按钮。
+- [x] 审查修复：恢复面板推荐标签使用独立索引，不再随选中项移动；悬停说明优先显示悬停项，
+      离开后回到当前选中项，真实窗口已验证。
+- [x] 审查修复：任务行「移除」对排队与已结束任务生效，运行中或带恢复门闩的任务拒绝移除，
+      真实窗口验证点击后 `tasks.json` 任务数 1 → 0。
+- [x] 审查修复：Notice 与恢复完成提示的状态栏文案改走 i18n，不再硬编码中文。
 - [x] 原生 Windows 托盘窗口与菜单（显示主窗口 / 退出）；受限宿主无法注册图标时回退到任务栏最小化。
 - [x] 托盘注册失败只记录诊断与提示，主程序继续运行；`Shell_NotifyIconW(NIM_ADD)` 返回 `ERROR_ACCESS_DENIED` 时已实测回退。
 - [ ] 普通桌面双击会话下的真实托盘显示与菜单点击；2026-12-05 经 Shell COM 重试后进程仍是 low integrity，`Shell_NotifyIconW(NIM_ADD)` 返回 `ERROR_ACCESS_DENIED`。
@@ -144,11 +156,14 @@
 cargo fmt --all -- --check  → 通过
 cargo check --all-targets   → 0 error / 0 warning
 cargo clippy --all-targets -- -D warnings → 通过
-cargo test --locked --offline → 154 passed; 0 failed（需 build.ps1 的 CARGO_PROFILE_DEV_DEBUG=0）
+cargo test --locked --offline → 161 passed; 0 failed（需 build.ps1 的 CARGO_PROFILE_DEV_DEBUG=0）
 cargo build --locked --offline --release → target/release/steamserver-downloader.exe
+恢复 journal 生命周期      → 成功退役、写队列优先与不可发布目标均有回归测试；两项故障注入测试仍待补
 actionlint 1.7.12            → 通过
 package-release.ps1         → dist/Steamserver-Downloader-0.1.0-win-x64.zip + .sha256
 GUI 冒烟                    → 进程存活，data/{catalog,locales,logs,servers,steamcmd,updates,updater} + logs/app.log
+恢复面板真实窗口            → 推荐标签、悬停说明与离开复位正常；取消后 settings/tasks/journal 哈希不变
+已结束任务移除              → 任务行显示「移除」，点击后 tasks.json 任务数 1 → 0
 图标校验                    → EXE 内嵌 7 档 ICO；WM_GETICON 返回有效句柄；标题栏渲染正确
 首启 / 英文界面              → 隔离目录实拍通过
 收藏筛选                    → 收藏页仅显示 App 740，星标与持久化正常
@@ -167,6 +182,15 @@ Release ZIP 冒烟            → 解压后首启正常；新关闭确认弹窗�
 直接运行 `cargo test --locked` 而不设置 `CARGO_PROFILE_DEV_DEBUG=0` 会命中本机
 `ring` 的 `cl.exe D8050`（超长 `/Z7` 调试记录），这不是项目回归；
 `build.ps1` 已设置该环境变量，上面的测试命令是在该前提下执行的。
+
+## 仍需完成的专项测试
+
+- [ ] 启动加载时忽略“无待恢复任务”的 Completed journal。`load_pending_recoveries()` 已实现该过滤，
+      但当前只有 `completed_journal_can_be_retired` 覆盖 helper，尚未单独覆盖启动路径。
+- [ ] `Command::Recover` 队列持久化失败时 journal 保留的故障注入测试。当前代码顺序已改为
+      “先写队列、再删 journal”，但没有模拟 `persist()` 失败的专项用例。
+
+这两项是代码已修但测试未闭环的缺口，不以现有全量测试通过代替。
 
 ## 仍需真机验收（architecture.md §15.2 / §18）
 
@@ -194,19 +218,8 @@ Release ZIP 冒烟            → 解压后首启正常；新关闭确认弹窗�
 
 ## 2026-12-05 文档复核（历史记录）
 
-本轮复核以当前源码和仓库内既有证据为准，没有把“代码已实现”写成“真机已验收”，也没有补造截图或外部测试结果：
-
-- 实跑确认：`cargo fmt --all -- --check`、`cargo check --locked --all-targets`、
-  `cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked`
-  （154 passed / 0 failed）和 `cargo build --locked --release` 均通过。
-- 既有实测证据确认：匿名下载 App 90 约 906 MB、停止进程树无残留、冷/热启动 633/45/47 ms、
-  峰值 Working Set 29.5 MiB、Release ZIP 冒烟和真实 `v0.1.0` 资产校验均有效，已在“验证证据”中保留。
-- 文档同步：`architecture.md` 的首版验收清单、`README.md` 的验证状态与本文件不再互相矛盾。
-- 仍未完成且不能靠文档关闭的项目：普通桌面会话下的托盘显示与菜单点击、Windows 中文输入法人工验收、
-  Steam 账号登录与 Steam Guard、私有 Beta 密码交互、真实更新链路与配置保留、干净 Windows 运行库、
-  1 万行真实日志交互；这些项目继续列在上方待办中。
-
-该节的“文档同步”结论只对应当时的 2026-12-05 基线。2026-12-06 复核发现
-`architecture.md` 仍保留“需求与设计草案”标题和部分旧验收表述，已在本次修订中更正；
-上文的“当前结论”与“仍需真机验收”是最新状态。
+2026-12-05 以当时源码和仓库证据做过一次复核：`fmt` / `check` / `clippy` / `test` / `release build`
+均通过（当时 154 passed），App 90 匿名下载、停止进程树、启动/空闲性能和 Release ZIP 首启的证据有效。
+当时发现的文档不一致已在 2026-12-06 修订；测试数量、当前状态和剩余待办统一以本文档上方各节为准，
+修复过程见 [fix-history.md](fix-history.md)。
 

@@ -266,10 +266,28 @@ pub fn write_recovery_marker(root: &Path, state: &RecoveryState) -> Result<PathB
         .with_context(|| format!("failed to create recovery directory {}", root.display()))?;
     validate_recovery_session_id(&state.session_id)?;
     validate_recovery_state_paths(root, state)?;
-    let path = root.join(format!("recovery-{}.json", state.session_id));
+    let path = recovery_marker_path(root, &state.session_id)?;
     let bytes = serde_json::to_vec_pretty(state).context("failed to serialize recovery marker")?;
     atomic_write(&path, &bytes)?;
     Ok(path)
+}
+
+/// Build the canonical journal path only after the session id has been
+/// validated, so a hand-edited id cannot escape the recovery directory.
+pub fn recovery_marker_path(root: &Path, session_id: &str) -> Result<PathBuf> {
+    validate_recovery_session_id(session_id)?;
+    Ok(root.join(format!("recovery-{session_id}.json")))
+}
+
+/// Remove a journal after its filesystem work and the queue state agree.
+pub fn retire_recovery_marker(root: &Path, session_id: &str) -> Result<()> {
+    let path = recovery_marker_path(root, session_id)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to retire recovery journal {}", path.display())),
+    }
 }
 
 pub fn read_recovery_markers(root: &Path) -> Result<Vec<RecoveryState>> {
@@ -338,15 +356,19 @@ impl RecoveryState {
     pub fn available_actions(&self) -> RecoveryOptions {
         RecoveryOptions {
             // `recover` publishes the staged directory when it is still there and
-            // otherwise only finishes a target that was already published. With
-            // the staged directory present, the one case that cannot succeed is
-            // moving the current target aside when that name is already taken.
+            // otherwise only finishes a target that was already published. A
+            // staged tree can be published only if the target is free, or if it
+            // can still be moved aside without colliding with a `.previous`.
+            // Without a staged tree, a published journal still needs the target
+            // itself; a flag alone is not proof that anything was installed.
             complete_switch: if self.staged_dir.is_dir() {
-                !(self.target_dir.exists()
-                    && !self.previous_switched
-                    && previous_path(&self.target_dir).exists())
+                if self.target_dir.exists() {
+                    !self.previous_switched && !previous_path(&self.target_dir).exists()
+                } else {
+                    true
+                }
             } else {
-                self.target_published
+                self.target_published && self.target_dir.is_dir()
             },
             restore_previous: self
                 .previous_dir
@@ -570,16 +592,28 @@ fn staging_path_for(staged: &Path, purpose: &str) -> PathBuf {
 }
 
 pub fn recover(root: &Path, session_id: &str, action: RecoveryAction) -> Result<InstallSummary> {
-    let marker_path = root.join(format!("recovery-{session_id}.json"));
+    validate_recovery_session_id(session_id)?;
+    let marker_path = recovery_marker_path(root, session_id)?;
     let bytes = fs::read(&marker_path)
         .with_context(|| format!("failed to read recovery marker {}", marker_path.display()))?;
     let mut state: RecoveryState =
         serde_json::from_slice(&bytes).context("invalid recovery marker")?;
-    validate_recovery_session_id(session_id)?;
     validate_recovery_state_paths(root, &state)?;
     let mut recovered_preserved = Vec::new();
     match action {
         RecoveryAction::CompleteSwitch => {
+            // The availability check in `RecoveryState` mirrors these two
+            // preconditions; keep them here too for direct API callers.
+            if state.staged_dir.is_dir()
+                && !state.target_published
+                && state.target_dir.exists()
+                && state.previous_switched
+            {
+                bail!("target already exists while a previous switch is recorded");
+            }
+            if !state.staged_dir.is_dir() && state.target_published && !state.target_dir.is_dir() {
+                bail!("published target is missing; there is nothing to finish");
+            }
             let mut preserved = Vec::new();
             if state.staged_dir.is_dir() {
                 if state.target_dir.exists() && !state.previous_switched {
@@ -1070,8 +1104,14 @@ pub async fn install_server(
         .is_some_and(|events| events.has_listener());
     let result = execute_staged(manager, request, is_update, &mut state, &recovery_root).await;
     match result {
-        Ok(mut summary) => {
-            summary.recovery_marker = Some(marker);
+        Ok(summary) => {
+            // A successful install writes a terminal journal so a crash after
+            // the last rename is still diagnosable. Once the queue can be
+            // updated, that journal must go: leaving it makes the next launch
+            // offer recovery for an installation that already succeeded.
+            if let Err(error) = retire_recovery_marker(&recovery_root, &session_id) {
+                tracing::warn!(%error, session_id = %session_id, "failed to retire completed recovery journal");
+            }
             Ok(summary)
         }
         Err(error) => {
@@ -1690,6 +1730,78 @@ mod tests {
         assert!(!options.restore_previous);
         assert!(options.discard_staging);
         assert_eq!(state.recommended_action(), RecoveryAction::DiscardStaging);
+    }
+
+    #[test]
+    fn complete_switch_requires_a_publishable_target() {
+        let layout = Layout::new("publishable");
+        let recovery_root = layout.recovery_root();
+        let target = layout.target("740");
+        let staged = layout.staged("740-staging");
+        let mut state = RecoveryState {
+            session_id: Uuid::new_v4().to_string(),
+            app_id: 740,
+            target_dir: target.clone(),
+            staged_dir: staged.clone(),
+            previous_dir: None,
+            phase: InstallPhase::Finalizing,
+            marker_complete_switch: true,
+            previous_switched: true,
+            target_published: false,
+            configs_preserved: false,
+            updated_at: now_secs(),
+        };
+        // A previous switch already parked the old version, so `recover` will
+        // not move the current target aside before publishing staging.
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        write_recovery_marker(&recovery_root, &state).unwrap();
+        assert!(!state.available_actions().complete_switch);
+        assert!(recover(
+            &recovery_root,
+            &state.session_id,
+            RecoveryAction::CompleteSwitch
+        )
+        .is_err());
+
+        // A published journal whose target vanished has nothing to finish.
+        fs::remove_dir_all(&target).unwrap();
+        fs::remove_dir_all(&staged).unwrap();
+        state.previous_switched = false;
+        state.target_published = true;
+        write_recovery_marker(&recovery_root, &state).unwrap();
+        assert!(!state.available_actions().complete_switch);
+        assert!(recover(
+            &recovery_root,
+            &state.session_id,
+            RecoveryAction::CompleteSwitch
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn completed_journal_can_be_retired() {
+        let layout = Layout::new("retire");
+        let recovery_root = layout.recovery_root();
+        let state = RecoveryState {
+            session_id: Uuid::new_v4().to_string(),
+            app_id: 740,
+            target_dir: layout.target("740"),
+            staged_dir: layout.staged("740-staging"),
+            previous_dir: None,
+            phase: InstallPhase::Completed,
+            marker_complete_switch: false,
+            previous_switched: false,
+            target_published: false,
+            configs_preserved: false,
+            updated_at: now_secs(),
+        };
+        let marker = write_recovery_marker(&recovery_root, &state).unwrap();
+        assert_eq!(read_recovery_markers(&recovery_root).unwrap().len(), 1);
+        retire_recovery_marker(&recovery_root, &state.session_id).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(read_recovery_markers(&recovery_root).unwrap().len(), 0);
+        retire_recovery_marker(&recovery_root, &state.session_id).unwrap();
     }
 
     #[test]

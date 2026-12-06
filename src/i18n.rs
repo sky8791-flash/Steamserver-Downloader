@@ -828,6 +828,12 @@ mod tests {
             en.t("error.network"),
             "Network request failed. Existing cached data remains available."
         );
+        assert_eq!(zh.t("action.handle_recovery"), "处理…");
+        assert_eq!(en.t("action.handle_recovery"), "Handle…");
+        assert_eq!(zh.t("recovery.title"), "上次更新没做完");
+        assert_eq!(en.t("recovery.title"), "Installation unfinished");
+        assert_eq!(zh.t("notice.task_removed"), "已删除任务记录：{name}");
+        assert_eq!(en.t("notice.task_removed"), "Task record removed: {name}");
         assert_eq!(zh.t("update.confirm_title"), "更新已就绪");
         assert_eq!(en.t("update.confirm_title"), "Update is ready");
         assert_eq!(zh.t("update.wait_task"), "等待当前任务");

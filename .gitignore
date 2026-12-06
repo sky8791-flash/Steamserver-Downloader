@@ -23,3 +23,19 @@ metadata.json
 *.tmp
 *.log
 *.rs.bk
+
+# 可执行文件与动态库（发布包统一由 dist/ 生成，不入库）
+*.exe
+*.dll
+*.dylib
+*.so
+
+# 日志轮转副本与 Python/编辑器/系统生成文件
+*.log.*
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

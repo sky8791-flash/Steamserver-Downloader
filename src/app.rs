@@ -5,7 +5,7 @@
 //! SteamCMD/installer work and report structured events back to the UI thread.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -22,7 +22,7 @@ use crate::config::{
 use crate::credentials::{CredentialSaveMode, CredentialStore, Credentials};
 use crate::diagnostics::{self, DiagnosticsOptions};
 use crate::i18n::{I18n, Language};
-use crate::installer::{InstallRequest, RecoveryAction, RecoveryState};
+use crate::installer::{InstallPhase, InstallRequest, RecoveryAction, RecoveryState};
 use crate::logging::{cleanup_old_logs, redact, TaskLogWriter, TASK_LOG_RETENTION};
 use crate::process::ProcessEvent;
 use crate::shell;
@@ -170,6 +170,39 @@ struct AppState {
     pending_update_after_tasks: bool,
 }
 
+/// Load journals that still need an operator decision. A terminal journal is
+/// evidence of work the installer already finished; it must not keep a task in
+/// the recovery state after the queue has been resolved. Keeping it while the
+/// queue still has the gate set preserves a retry path for a failed queue write.
+fn load_pending_recoveries(root: &Path, queue: &TaskQueue) -> Vec<RecoveryState> {
+    let mut states = crate::installer::read_recovery_markers(root).unwrap_or_else(|error| {
+        tracing::warn!(%error, "failed to read recovery journals");
+        Vec::new()
+    });
+    states.retain(|state| {
+        if state.phase != InstallPhase::Completed {
+            return true;
+        }
+        let still_gated = queue.tasks().iter().any(|task| {
+            task.recovery_required && task.install_dir == state.target_dir
+        });
+        if !still_gated {
+            match crate::installer::recovery_marker_path(root, &state.session_id) {
+                Ok(path) => {
+                    if let Err(error) = std::fs::remove_file(&path) {
+                        if error.kind() != std::io::ErrorKind::NotFound {
+                            tracing::warn!(%error, path = %path.display(), "failed to retire a stale recovery journal");
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "invalid session in a recovery journal"),
+            }
+        }
+        still_gated
+    });
+    states
+}
+
 impl AppState {
     fn initialize(paths: DataPaths) -> Result<Self> {
         let credential_store = CredentialStore::new(paths.data_dir());
@@ -185,11 +218,7 @@ impl AppState {
         // An interrupted switch is only recoverable through its journal, so the
         // startup scan must happen before any task is offered for retry.
         let pending_recoveries =
-            crate::installer::read_recovery_markers(&paths.staging_dir().join(".recovery"))
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "failed to read recovery journals");
-                    Vec::new()
-                });
+            load_pending_recoveries(&paths.staging_dir().join(".recovery"), &queue);
         Ok(Self {
             paths,
             settings: loaded.settings,
@@ -384,16 +413,27 @@ impl AppState {
                     .recovery_marker
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("recovery did not return its journal path"))?;
-                // The journal is deliberately removed before the in-memory
-                // marker. If that removal fails, leaving the task gated makes
-                // the same action safely repeatable; if the queue write then
-                // fails, the journal's Completed phase is still enough to
-                // recognize the retained paths.
+                let next_status = match action {
+                    RecoveryAction::CompleteSwitch => TaskStatus::Completed,
+                    _ => TaskStatus::Stopped,
+                };
+                let message_key = match action {
+                    RecoveryAction::CompleteSwitch => "recovery.done_complete",
+                    RecoveryAction::RestorePrevious => "recovery.done_restore",
+                    _ => "recovery.done_discard",
+                };
+                // Persist the queue before retiring the journal. If the queue
+                // write fails, the task stays gated and the journal remains so
+                // the operator can repeat the action after a restart.
+                self.queue
+                    .mark_recovery_resolved(&id, next_status)
+                    .context("failed to clear the task recovery marker")?;
+                // Once the queue is resolved a leftover journal is only stale
+                // evidence; failing to delete it must not report recovery as
+                // failed. The startup filter ignores it for an ungated task.
                 if let Err(error) = std::fs::remove_file(&marker) {
                     if error.kind() != std::io::ErrorKind::NotFound {
-                        return Err(error).with_context(|| {
-                            format!("failed to retire recovery journal {}", marker.display())
-                        });
+                        tracing::warn!(%error, path = %marker.display(), "failed to retire recovery journal");
                     }
                 }
                 // Scripts are a per-run implementation detail. Retire their
@@ -415,19 +455,6 @@ impl AppState {
                 }
                 self.pending_recoveries
                     .retain(|state| state.session_id != recovery.session_id);
-                let next_status = match action {
-                    RecoveryAction::CompleteSwitch => TaskStatus::Completed,
-                    _ => TaskStatus::Stopped,
-                };
-                let message_key = match action {
-                    RecoveryAction::CompleteSwitch => "recovery.done_complete",
-                    RecoveryAction::RestorePrevious => "recovery.done_restore",
-                    _ => "recovery.done_discard",
-                };
-                self.queue
-                    .mark_recovery_resolved(&id, next_status)
-                    .context("failed to clear the task recovery marker")?;
-                let _ = summary;
                 self.touch();
                 let _ = tx.send(BackendEvent::RecoveryFinished {
                     title: self.i18n.t("recovery.done_title").to_string(),
@@ -1314,7 +1341,7 @@ fn task_model(state: &AppState) -> ModelRc<TaskItem> {
                     .unwrap_or_else(|| "—".into())
                     .into(),
                 install_dir: task.install_dir.display().to_string().into(),
-                removable: !task.recovery_required
+                removable: recovery.is_none()
                     && (task.status == TaskStatus::Queued || task.status.is_terminal()),
                 // A task that still needs journal recovery is not retryable: doing
                 // so would hide a parked `.previous` directory from the operator.
@@ -2103,14 +2130,19 @@ pub fn run() -> Result<()> {
                     }
                     BackendEvent::Notice { message, error } => {
                         ui.set_notice(message.into());
-                        ui.set_task_status(if error { "操作失败" } else { "就绪" }.into());
+                        let status = if error {
+                            state.i18n.t("notice.operation_failed")
+                        } else {
+                            state.i18n.t("notice.ready")
+                        };
+                        ui.set_task_status(status.into());
                     }
                     BackendEvent::RecoveryFinished { title, message } => {
                         ui.set_feedback_title(title.into());
                         ui.set_feedback_message(message.clone().into());
                         ui.set_feedback_open(true);
                         ui.set_notice(message.into());
-                        ui.set_task_status("就绪".into());
+                        ui.set_task_status(state.i18n.t("notice.ready").into());
                     }
                     BackendEvent::VersionInfo(info) => {
                         if state.catalog.cache_app_info(&info, now_seconds()) {
@@ -2424,7 +2456,9 @@ pub fn run() -> Result<()> {
     ui.on_remove_task(move |index| {
         let Ok(state) = state.lock() else { return };
         if let Some(task) = state.queue.tasks().get(index as usize) {
-            if task.status == TaskStatus::Queued {
+            if (task.status == TaskStatus::Queued || task.status.is_terminal())
+                && state.recovery_for_task(task).is_none()
+            {
                 let _ = tx.send(Command::Remove(task.id.clone()));
             }
         }
@@ -2505,6 +2539,11 @@ pub fn run() -> Result<()> {
         // recommendation is no longer possible on disk, fall back to the first
         // action that is; with none left the confirm button stays disabled.
         let recommended = recovery.recommended_action();
+        let recommended_index = match recommended {
+            RecoveryAction::CompleteSwitch => 0,
+            RecoveryAction::RestorePrevious | RecoveryAction::KeepPrevious => 1,
+            RecoveryAction::DiscardStaging => 2,
+        };
         let choice = if options.supports(recommended) {
             match recommended {
                 RecoveryAction::CompleteSwitch => 0,
@@ -2524,6 +2563,7 @@ pub fn run() -> Result<()> {
         ui.set_recovery_task_name(task.name.clone().into());
         ui.set_recovery_task_dir(task.install_dir.display().to_string().into());
         ui.set_recovery_choice(choice);
+        ui.set_recovery_recommended_index(recommended_index);
         ui.set_recovery_can_complete(options.complete_switch);
         ui.set_recovery_can_restore(options.restore_previous);
         ui.set_recovery_can_discard(options.discard_staging);
