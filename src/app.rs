@@ -102,6 +102,11 @@ enum BackendEvent {
         message: String,
         error: bool,
     },
+    /// A recovery action finished and must be acknowledged in a dialog.
+    RecoveryFinished {
+        title: String,
+        message: String,
+    },
     /// One successful public-build lookup.
     VersionInfo(AppInfo),
     /// The version sweep finished; counts feed the notice line.
@@ -324,10 +329,18 @@ impl AppState {
                 }
             }
             Command::Remove(id) => {
-                self.queue
-                    .remove_queued(&id)
+                let removed = self
+                    .queue
+                    .remove_task(&id)
                     .context("failed to remove queued task")?;
                 self.pending_secrets.remove(&id);
+                let message = self
+                    .i18n
+                    .format("notice.task_removed", &[("name", &removed.name)]);
+                let _ = tx.send(BackendEvent::Notice {
+                    message,
+                    error: false,
+                });
                 self.touch();
             }
             Command::Retry(id) => {
@@ -402,14 +415,23 @@ impl AppState {
                 }
                 self.pending_recoveries
                     .retain(|state| state.session_id != recovery.session_id);
+                let next_status = match action {
+                    RecoveryAction::CompleteSwitch => TaskStatus::Completed,
+                    _ => TaskStatus::Stopped,
+                };
+                let message_key = match action {
+                    RecoveryAction::CompleteSwitch => "recovery.done_complete",
+                    RecoveryAction::RestorePrevious => "recovery.done_restore",
+                    _ => "recovery.done_discard",
+                };
                 self.queue
-                    .mark_recovery_resolved(&id, action == RecoveryAction::CompleteSwitch)
+                    .mark_recovery_resolved(&id, next_status)
                     .context("failed to clear the task recovery marker")?;
                 let _ = summary;
                 self.touch();
-                let _ = tx.send(BackendEvent::Notice {
-                    message: format!("恢复操作完成：{}", task.install_dir.display()),
-                    error: false,
+                let _ = tx.send(BackendEvent::RecoveryFinished {
+                    title: self.i18n.t("recovery.done_title").to_string(),
+                    message: format!("{} — {}", self.i18n.t(message_key), task.name),
                 });
             }
             Command::ToggleQueue => {
@@ -1120,7 +1142,11 @@ fn localized_text(i18n: &I18n) -> UiText {
         subtitle_settings: text("page.settings_subtitle"),
         queue_paused: text("status.paused"),
         diagnostics: text("action.diagnostics"),
+        ok: text("action.ok"),
         exit: text("action.exit"),
+        exit_title: text("exit.title"),
+        exit_body: text("exit.body"),
+        hide_window: text("action.hide_window"),
 
         search_placeholder: text("catalog.search_placeholder"),
         filter_all: text("catalog.filter_all"),
@@ -1158,6 +1184,22 @@ fn localized_text(i18n: &I18n) -> UiText {
         complete_switch: text("action.complete_switch"),
         restore_previous: text("action.restore_previous"),
         discard_staging: text("action.discard_staging"),
+        handle_recovery: text("action.handle_recovery"),
+        recovery_title: text("recovery.title"),
+        recovery_body: text("recovery.body"),
+        recovery_recommended: text("recovery.recommended"),
+        recovery_complete_effect: text("recovery.complete_effect"),
+        recovery_complete_detail: text("recovery.complete_detail"),
+        recovery_restore_effect: text("recovery.restore_effect"),
+        recovery_restore_detail: text("recovery.restore_detail"),
+        recovery_discard_effect: text("recovery.discard_effect"),
+        recovery_discard_detail: text("recovery.discard_detail"),
+        recovery_unavailable_complete: text("recovery.unavailable_complete"),
+        recovery_unavailable_restore: text("recovery.unavailable_restore"),
+        recovery_unavailable_discard: text("recovery.unavailable_discard"),
+        recovery_none_available: text("recovery.none_available"),
+        recovery_choose_hint: text("recovery.choose_hint"),
+        recovery_confirm_idle: text("recovery.confirm_idle"),
         retry: text("action.retry"),
         remove: text("action.remove"),
         empty_tasks: text("task.empty_tasks"),
@@ -1254,6 +1296,7 @@ fn task_model(state: &AppState) -> ModelRc<TaskItem> {
         .iter()
         .map(|task| {
             let recovery = state.recovery_for_task(task);
+            let options = recovery.map(RecoveryState::available_actions);
             TaskItem {
                 id: task.id.clone().into(),
                 name: task.name.clone().into(),
@@ -1271,7 +1314,8 @@ fn task_model(state: &AppState) -> ModelRc<TaskItem> {
                     .unwrap_or_else(|| "—".into())
                     .into(),
                 install_dir: task.install_dir.display().to_string().into(),
-                removable: task.status == TaskStatus::Queued,
+                removable: !task.recovery_required
+                    && (task.status == TaskStatus::Queued || task.status.is_terminal()),
                 // A task that still needs journal recovery is not retryable: doing
                 // so would hide a parked `.previous` directory from the operator.
                 retryable: task.status.is_terminal()
@@ -1286,6 +1330,9 @@ fn task_model(state: &AppState) -> ModelRc<TaskItem> {
                         RecoveryAction::KeepPrevious => 1,
                     })
                     .unwrap_or(-1),
+                recovery_can_complete: options.is_some_and(|options| options.complete_switch),
+                recovery_can_restore: options.is_some_and(|options| options.restore_previous),
+                recovery_can_discard: options.is_some_and(|options| options.discard_staging),
                 log_available: task.log_path.is_file(),
             }
         })
@@ -1466,6 +1513,9 @@ fn refresh(ui: &MainWindow, state: &AppState, log_lines: &[String], rendered_rev
                             || old.retryable != new.retryable
                             || old.removable != new.removable
                             || old.recovery_required != new.recovery_required
+                            || old.recovery_can_complete != new.recovery_can_complete
+                            || old.recovery_can_restore != new.recovery_can_restore
+                            || old.recovery_can_discard != new.recovery_can_discard
                     })
             });
             if changed {
@@ -1978,6 +2028,9 @@ pub fn run() -> Result<()> {
                             if let Err(error) = ui.window().show() {
                                 tracing::warn!(%error, "failed to restore the window from the tray");
                             }
+                            if let Ok(state) = state.lock() {
+                                ui.set_notice(state.i18n.t("notice.window_restored").into());
+                            }
                         }
                         TrayEvent::Quit => {
                             request_quit(&state, &tray_command_tx);
@@ -2051,6 +2104,13 @@ pub fn run() -> Result<()> {
                     BackendEvent::Notice { message, error } => {
                         ui.set_notice(message.into());
                         ui.set_task_status(if error { "操作失败" } else { "就绪" }.into());
+                    }
+                    BackendEvent::RecoveryFinished { title, message } => {
+                        ui.set_feedback_title(title.into());
+                        ui.set_feedback_message(message.clone().into());
+                        ui.set_feedback_open(true);
+                        ui.set_notice(message.into());
+                        ui.set_task_status("就绪".into());
                     }
                     BackendEvent::VersionInfo(info) => {
                         if state.catalog.cache_app_info(&info, now_seconds()) {
@@ -2379,7 +2439,7 @@ pub fn run() -> Result<()> {
             return;
         };
         if task.recovery_required {
-            ui.set_recovery_hint("请先完成、恢复旧版或清理暂存，再重试该任务。".into());
+            ui.set_recovery_hint(state.i18n.t("recovery.retry_blocked").into());
             return;
         }
         if task.status.is_terminal() && task.status != TaskStatus::Completed {
@@ -2396,7 +2456,7 @@ pub fn run() -> Result<()> {
             return;
         };
         if !task.recovery_required {
-            ui.set_recovery_hint("该任务不需要恢复处理。".into());
+            ui.set_recovery_hint(state.i18n.t("recovery.not_needed").into());
             return;
         }
         let recovery_action = match action {
@@ -2405,10 +2465,70 @@ pub fn run() -> Result<()> {
             2 => RecoveryAction::DiscardStaging,
             _ => return,
         };
+        // The panel only offers actions the journal can still honour, but the
+        // disk can change between opening it and confirming.
+        if let Some(recovery) = state.recovery_for_task(task) {
+            if !recovery.available_actions().supports(recovery_action) {
+                ui.set_recovery_hint(
+                    state
+                        .i18n
+                        .t(match recovery_action {
+                            RecoveryAction::CompleteSwitch => "recovery.unavailable_complete",
+                            RecoveryAction::RestorePrevious => "recovery.unavailable_restore",
+                            _ => "recovery.unavailable_discard",
+                        })
+                        .into(),
+                );
+                return;
+            }
+        }
         let _ = tx.send(Command::Recover {
             id: task.id.clone(),
             action: recovery_action,
         });
+    });
+    let state = state_arc.clone();
+    let weak = ui.as_weak();
+    ui.on_open_recovery(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(state) = state.lock() else { return };
+        let Some(task) = state.queue.tasks().get(index as usize) else {
+            return;
+        };
+        let Some(recovery) = state.recovery_for_task(task) else {
+            ui.set_recovery_hint(state.i18n.t("recovery.not_needed").into());
+            return;
+        };
+        let options = recovery.available_actions();
+        // The recommended action is pre-selected but never auto-applied: the
+        // operator still has to confirm an irreversible choice. When the
+        // recommendation is no longer possible on disk, fall back to the first
+        // action that is; with none left the confirm button stays disabled.
+        let recommended = recovery.recommended_action();
+        let choice = if options.supports(recommended) {
+            match recommended {
+                RecoveryAction::CompleteSwitch => 0,
+                RecoveryAction::RestorePrevious | RecoveryAction::KeepPrevious => 1,
+                RecoveryAction::DiscardStaging => 2,
+            }
+        } else if options.complete_switch {
+            0
+        } else if options.restore_previous {
+            1
+        } else if options.discard_staging {
+            2
+        } else {
+            -1
+        };
+        ui.set_recovery_task_index(index);
+        ui.set_recovery_task_name(task.name.clone().into());
+        ui.set_recovery_task_dir(task.install_dir.display().to_string().into());
+        ui.set_recovery_choice(choice);
+        ui.set_recovery_can_complete(options.complete_switch);
+        ui.set_recovery_can_restore(options.restore_previous);
+        ui.set_recovery_can_discard(options.discard_staging);
+        ui.set_recovery_hover_choice(-1);
+        ui.set_recovery_open(true);
     });
     let state = state_arc.clone();
     let weak = ui.as_weak();
@@ -2942,21 +3062,35 @@ pub fn run() -> Result<()> {
         state.touch();
     });
 
+    let tray_available = tray_handle.is_some();
     let weak = ui.as_weak();
+    let state = state_arc.clone();
     ui.on_close_to_tray(move || {
-        if let Some(ui) = weak.upgrade() {
+        let Some(ui) = weak.upgrade() else { return };
+        let notice_key = if tray_available {
+            match ui.window().hide() {
+                Ok(()) => "notice.window_hidden",
+                Err(error) => {
+                    tracing::warn!(%error, "failed to hide the window; minimizing instead");
+                    ui.window().set_minimized(true);
+                    "notice.window_minimized"
+                }
+            }
+        } else {
             ui.window().set_minimized(true);
-            ui.set_notice("窗口已最小化；再次启动程序会恢复当前实例。".into());
+            "notice.window_minimized"
+        };
+        if let Ok(state) = state.lock() {
+            ui.set_notice(state.i18n.t(notice_key).into());
         }
     });
-    // The OS close button minimizes rather than destroying the window, keeping
-    // running downloads reachable and avoiding an unrecoverable hidden window.
-    // KeepWindowShown is essential here: returning HideWindow after minimizing
-    // hides the taskbar entry as well, leaving no way back into the app.
+    // The OS close button asks the operator to choose between quitting and
+    // hiding the window. KeepWindowShown prevents Slint from destroying the
+    // window before that choice is made.
     let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
         if let Some(ui) = weak.upgrade() {
-            ui.window().set_minimized(true);
+            ui.set_exit_confirm_open(true);
         }
         slint::CloseRequestResponse::KeepWindowShown
     });
@@ -3050,11 +3184,13 @@ pub fn run() -> Result<()> {
         if !state.pending_recoveries.is_empty() {
             ui.set_page(1);
             ui.set_notice(
-                format!(
-                    "发现 {} 个未完成的安装。请在任务页选择“完成切换”“恢复旧版”或“清理暂存”。",
-                    state.pending_recoveries.len()
-                )
-                .into(),
+                state
+                    .i18n
+                    .format(
+                        "notice.pending_recoveries",
+                        &[("count", &state.pending_recoveries.len().to_string())],
+                    )
+                    .into(),
             );
         }
         // Auto-update is an explicit setting, so it must actually run at startup.
