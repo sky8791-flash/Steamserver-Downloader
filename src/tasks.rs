@@ -695,8 +695,7 @@ impl TaskQueue {
         self.persist_or_rollback(|this| this.snapshot = before)
     }
 
-    /// Only queued tasks can be removed. Directory cleanup belongs to the
-    /// installer and is intentionally not performed by this data model.
+    /// Only queued tasks can be removed through the legacy entry point.
     pub fn remove_queued(&mut self, id: &str) -> Result<Task, QueueError> {
         let index = self
             .snapshot
@@ -706,6 +705,26 @@ impl TaskQueue {
             .ok_or_else(|| QueueError::TaskNotFound(id.to_string()))?;
         if self.snapshot.tasks[index].status != TaskStatus::Queued {
             return Err(QueueError::OnlyQueuedTasksCanBeRemoved(id.to_string()));
+        }
+        let before = self.snapshot.clone();
+        let removed = self.snapshot.tasks.remove(index);
+        self.persist_or_rollback(|this| this.snapshot = before)?;
+        Ok(removed)
+    }
+
+    /// Remove a queued or finished task record. Active work is never removed:
+    /// stopping it first keeps the queue consistent with the running process.
+    /// Directory cleanup belongs to the installer and is intentionally not
+    /// performed by this data model.
+    pub fn remove_task(&mut self, id: &str) -> Result<Task, QueueError> {
+        let index = self
+            .snapshot
+            .tasks
+            .iter()
+            .position(|task| task.id == id)
+            .ok_or_else(|| QueueError::TaskNotFound(id.to_string()))?;
+        if self.snapshot.tasks[index].status.is_active() {
+            return Err(QueueError::ActiveTaskCannotBeRemoved(id.to_string()));
         }
         let before = self.snapshot.clone();
         let removed = self.snapshot.tasks.remove(index);
@@ -779,10 +798,11 @@ impl TaskQueue {
     }
 
     /// Clear the recovery gate after the installer has applied an explicit
-    /// action. A completed switch means the target is now usable; the other
-    /// actions leave a deliberately retryable task so the operator can choose
-    /// the next step.
-    pub fn mark_recovery_resolved(&mut self, id: &str, completed: bool) -> Result<(), QueueError> {
+    /// action and move the task to the status that matches that action.
+    pub fn mark_recovery_resolved(&mut self, id: &str, next: TaskStatus) -> Result<(), QueueError> {
+        if !next.is_terminal() {
+            return Err(QueueError::InvalidRecoveryStatus(next));
+        }
         let index = self
             .snapshot
             .tasks
@@ -791,12 +811,19 @@ impl TaskQueue {
             .ok_or_else(|| QueueError::TaskNotFound(id.to_string()))?;
         let before = self.snapshot.clone();
         self.snapshot.tasks[index].mark_recovery_resolved();
-        if completed {
-            self.snapshot.tasks[index].status = TaskStatus::Completed;
-            self.snapshot.tasks[index].error = None;
-            self.snapshot.tasks[index].finished_at = Some(now_seconds());
-            self.snapshot.tasks[index].progress.phase = "completed".into();
-            self.snapshot.tasks[index].progress.percent = Some(100.0);
+        let task = &mut self.snapshot.tasks[index];
+        task.status = next;
+        task.finished_at = Some(now_seconds());
+        task.progress.phase = match next {
+            TaskStatus::Completed => "completed".into(),
+            TaskStatus::Failed => "failed".into(),
+            TaskStatus::Stopped => "stopped".into(),
+            TaskStatus::Interrupted => "interrupted".into(),
+            _ => unreachable!("validated as terminal"),
+        };
+        task.progress.percent = (next == TaskStatus::Completed).then_some(100.0);
+        if next == TaskStatus::Completed {
+            task.error = None;
         }
         self.snapshot
             .interrupted_ids
@@ -840,8 +867,12 @@ pub enum QueueError {
     MultipleActiveTasks,
     #[error("only queued tasks can be removed ({0})")]
     OnlyQueuedTasksCanBeRemoved(String),
+    #[error("active task {0} cannot be removed")]
+    ActiveTaskCannotBeRemoved(String),
     #[error("task {0} is not retryable")]
     TaskNotRetryable(String),
+    #[error("recovery resolution requires a terminal status, got {0:?}")]
+    InvalidRecoveryStatus(TaskStatus),
     #[error("task {0} requires recovery before retry")]
     RecoveryRequired(String),
     #[error("task {0} is not active")]
@@ -1043,6 +1074,25 @@ mod tests {
     }
 
     #[test]
+    fn queued_and_finished_task_records_can_be_removed() {
+        let temp = TempDir::new();
+        let mut queue = queue(&temp.0.join("tasks.json"));
+        queue.enqueue(task("a", 1)).unwrap();
+        queue.enqueue(task("b", 2)).unwrap();
+        queue.enqueue(task("c", 3)).unwrap();
+        queue.start_next(20).unwrap();
+        assert!(matches!(
+            queue.remove_task("a"),
+            Err(QueueError::ActiveTaskCannotBeRemoved(_))
+        ));
+        queue.fail("a", "network", 21).unwrap();
+        queue.remove_task("a").unwrap();
+        queue.remove_task("b").unwrap();
+        assert_eq!(queue.tasks().len(), 1);
+        assert_eq!(queue.tasks()[0].id, "c");
+    }
+
+    #[test]
     fn retry_preserves_task_and_clears_failure_state() {
         let temp = TempDir::new();
         let mut queue = queue(&temp.0.join("tasks.json"));
@@ -1083,7 +1133,9 @@ mod tests {
         queue.enqueue(task("a", 1)).unwrap();
         queue.start_next(20).unwrap();
         let mut loaded = TaskQueue::load(&path).unwrap();
-        loaded.mark_recovery_resolved("a", false).unwrap();
+        loaded
+            .mark_recovery_resolved("a", TaskStatus::Stopped)
+            .unwrap();
         assert!(!loaded.snapshot().find("a").unwrap().recovery_required);
         assert!(loaded.interrupted_ids().is_empty());
     }
@@ -1175,7 +1227,9 @@ mod tests {
             Err(QueueError::RecoveryRequired(_))
         ));
         assert_eq!(loaded.snapshot(), &before);
-        loaded.mark_recovery_resolved("a", false).unwrap();
+        loaded
+            .mark_recovery_resolved("a", TaskStatus::Stopped)
+            .unwrap();
         loaded.retry_terminal("a").unwrap();
         assert_eq!(
             loaded.snapshot().find("a").unwrap().status,
@@ -1192,7 +1246,9 @@ mod tests {
         queue.start_next(20).unwrap();
         queue.transition("a", TaskStatus::Interrupted, 30).unwrap();
         assert!(queue.snapshot().find("a").unwrap().recovery_required);
-        queue.mark_recovery_resolved("a", true).unwrap();
+        queue
+            .mark_recovery_resolved("a", TaskStatus::Completed)
+            .unwrap();
         let task = queue.snapshot().find("a").unwrap();
         assert_eq!(task.status, TaskStatus::Completed);
         assert!(!task.recovery_required);
