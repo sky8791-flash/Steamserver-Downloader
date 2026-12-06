@@ -332,11 +332,35 @@ pub struct RecoveryState {
 }
 
 impl RecoveryState {
+    /// Which explicit actions can still succeed on disk. The UI must not offer
+    /// an action the journal can no longer honour, and the recommended action
+    /// has to fall back when its own precondition is gone.
+    pub fn available_actions(&self) -> RecoveryOptions {
+        RecoveryOptions {
+            // `recover` publishes the staged directory when it is still there and
+            // otherwise only finishes a target that was already published. With
+            // the staged directory present, the one case that cannot succeed is
+            // moving the current target aside when that name is already taken.
+            complete_switch: if self.staged_dir.is_dir() {
+                !(self.target_dir.exists()
+                    && !self.previous_switched
+                    && previous_path(&self.target_dir).exists())
+            } else {
+                self.target_published
+            },
+            restore_previous: self
+                .previous_dir
+                .as_deref()
+                .is_some_and(|previous| previous.is_dir()),
+            discard_staging: !self.previous_switched,
+        }
+    }
+
     pub fn recommended_action(&self) -> RecoveryAction {
         // A switched-away previous version is only meaningful while it is still
         // recorded; once it was removed, the session is complete and there is
         // nothing left to park.
-        if self.previous_switched && !self.configs_preserved {
+        let preferred = if self.previous_switched && !self.configs_preserved {
             RecoveryAction::CompleteSwitch
         } else if self.previous_switched
             && self.target_published
@@ -346,6 +370,40 @@ impl RecoveryState {
             RecoveryAction::KeepPrevious
         } else {
             RecoveryAction::DiscardStaging
+        };
+        let options = self.available_actions();
+        if options.supports(preferred) {
+            return preferred;
+        }
+        // Fall back to the most complete action that is still possible instead
+        // of recommending something that would fail on the first rename.
+        if options.complete_switch {
+            RecoveryAction::CompleteSwitch
+        } else if options.restore_previous {
+            RecoveryAction::RestorePrevious
+        } else {
+            RecoveryAction::DiscardStaging
+        }
+    }
+}
+
+/// Disk preconditions of the explicit recovery actions, derived from the same
+/// journal fields `recover` checks before its first rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryOptions {
+    pub complete_switch: bool,
+    pub restore_previous: bool,
+    pub discard_staging: bool,
+}
+
+impl RecoveryOptions {
+    pub fn supports(&self, action: RecoveryAction) -> bool {
+        match action {
+            RecoveryAction::CompleteSwitch => self.complete_switch,
+            // KeepPrevious parks the current target and restores the very same
+            // directory RestorePrevious needs.
+            RecoveryAction::RestorePrevious | RecoveryAction::KeepPrevious => self.restore_previous,
+            RecoveryAction::DiscardStaging => self.discard_staging,
         }
     }
 }
@@ -1569,6 +1627,111 @@ mod tests {
         )
         .is_err());
         assert!(state.staged_dir.is_dir());
+    }
+
+    #[test]
+    fn available_actions_match_what_recover_can_still_do() {
+        let layout = Layout::new("availability");
+        let recovery_root = layout.recovery_root();
+        let target = layout.target("740");
+        let staged = layout.staged("740-staging");
+        let previous = layout.servers().join("740.previous");
+        let mut state = RecoveryState {
+            session_id: Uuid::new_v4().to_string(),
+            app_id: 740,
+            target_dir: target.clone(),
+            staged_dir: staged.clone(),
+            previous_dir: Some(previous.clone()),
+            phase: InstallPhase::Finalizing,
+            marker_complete_switch: true,
+            previous_switched: true,
+            target_published: true,
+            configs_preserved: false,
+            updated_at: now_secs(),
+        };
+        // The journal claims a published target, but neither directory exists on
+        // disk. Restore and discard need a parked old version or an untouched
+        // switch, and finishing the switch would have nothing to copy from.
+        let options = state.available_actions();
+        assert!(!options.restore_previous);
+        assert!(!options.discard_staging);
+        assert!(!options.supports(RecoveryAction::KeepPrevious));
+
+        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        let options = state.available_actions();
+        assert!(options.complete_switch);
+        assert!(options.restore_previous);
+        // A parked previous version makes discarding the staging directory unsafe.
+        assert!(!options.discard_staging);
+        assert!(!options.supports(RecoveryAction::DiscardStaging));
+        assert!(recover(
+            &recovery_root,
+            &state.session_id,
+            RecoveryAction::DiscardStaging
+        )
+        .is_err());
+
+        // A staged directory that must be published over an occupied
+        // `.previous` name cannot complete; the UI must not offer it.
+        state.previous_switched = false;
+        fs::create_dir_all(&target).unwrap();
+        assert!(!state.available_actions().complete_switch);
+        assert!(recover(
+            &recovery_root,
+            &state.session_id,
+            RecoveryAction::CompleteSwitch
+        )
+        .is_err());
+
+        // Without a parked previous version, discarding staging is the safe path.
+        state.previous_dir = None;
+        let options = state.available_actions();
+        assert!(!options.restore_previous);
+        assert!(options.discard_staging);
+        assert_eq!(state.recommended_action(), RecoveryAction::DiscardStaging);
+    }
+
+    #[test]
+    fn recommendation_falls_back_when_its_precondition_is_gone() {
+        let layout = Layout::new("recommendation-fallback");
+        let staged = layout.staged("740-staging");
+        let previous = layout.servers().join("740.previous");
+        let mut state = RecoveryState {
+            session_id: Uuid::new_v4().to_string(),
+            app_id: 740,
+            target_dir: layout.target("740"),
+            staged_dir: staged.clone(),
+            previous_dir: Some(previous.clone()),
+            phase: InstallPhase::Finalizing,
+            marker_complete_switch: true,
+            previous_switched: true,
+            target_published: true,
+            configs_preserved: true,
+            updated_at: now_secs(),
+        };
+        // KeepPrevious is preferred while the old version is still parked.
+        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        assert_eq!(state.recommended_action(), RecoveryAction::KeepPrevious);
+
+        // Once the old version directory is gone the recommendation must not
+        // point at an action that would fail.
+        fs::remove_dir_all(&previous).unwrap();
+        assert_eq!(state.recommended_action(), RecoveryAction::CompleteSwitch);
+        assert!(state
+            .available_actions()
+            .supports(state.recommended_action()));
+
+        // With neither a staged directory nor a published target there is
+        // nothing left to finish; only a parked previous version can be used.
+        state.target_published = false;
+        fs::remove_dir_all(&staged).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        assert_eq!(state.recommended_action(), RecoveryAction::RestorePrevious);
+        assert!(state
+            .available_actions()
+            .supports(state.recommended_action()));
     }
 
     #[test]
