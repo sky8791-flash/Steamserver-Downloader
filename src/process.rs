@@ -20,13 +20,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 /// A successful SteamCMD root exit can leave a short-lived helper holding the
@@ -549,6 +550,84 @@ impl JobObject {
         }
         Ok(false)
     }
+
+    /// True when the job still contains a live process whose image matches
+    /// `image_name`. SteamCMD's bootstrap can exit 7 while a successor keeps
+    /// working, but it can also leave an unrelated helper (or an already-dead
+    /// process entry) holding the job open. Only a live SteamCMD successor may
+    /// keep the task active; everything else is stale.
+    fn has_live_image(&self, image_name: &str) -> Result<bool> {
+        // The struct carries a one-element array; reserve room for a realistic
+        // process count without a second query.
+        const MAX_PIDS: usize = 64;
+        let size = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+            + (MAX_PIDS - 1) * std::mem::size_of::<usize>();
+        let mut buffer = vec![0u8; size];
+        let mut returned = 0u32;
+        // SAFETY: the buffer is sized for the fixed header plus MAX_PIDS ids and
+        // the call writes at most that many bytes.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("QueryInformationJobObject failed");
+        }
+        // SAFETY: the buffer is aligned for usize and the call reported success.
+        let list = unsafe { &*(buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
+        let count = (list.NumberOfProcessIdsInList as usize).min(MAX_PIDS);
+        // `ProcessIdList` is declared as a one-element array; the ids continue
+        // past it, so read them through the raw buffer instead of indexing the
+        // typed field.
+        let ids_ptr = std::ptr::addr_of!(list.ProcessIdList).cast::<usize>();
+        for index in 0..count {
+            let pid = unsafe { *ids_ptr.add(index) } as u32;
+            if pid == 0 {
+                continue;
+            }
+            // SAFETY: OpenProcess may fail for a process that just exited; that
+            // is handled by skipping it.
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            if handle.is_null() {
+                continue;
+            }
+            let mut exit_code = 0u32;
+            let alive =
+                unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0 && exit_code == 259;
+            let matches = alive && unsafe { process_image_matches(handle, image_name) };
+            unsafe { CloseHandle(handle) };
+            if matches {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Compare a process image file name (not the full path) case-insensitively.
+unsafe fn process_image_matches(handle: HANDLE, image_name: &str) -> bool {
+    let mut buffer = [0u16; 512];
+    let mut size = buffer.len() as u32;
+    if QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) == 0 {
+        return false;
+    }
+    let path = String::from_utf16_lossy(&buffer[..size as usize]);
+    Path::new(&path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(image_name))
 }
 
 impl Drop for JobObject {
@@ -670,8 +749,8 @@ impl ManagedChild {
                 // its descendants have had a short drain window. Terminate any
                 // stale helper that still holds the job open, then report the
                 // root's real exit status instead of hanging forever.
-                if status.code() != Some(7)
-                    && root_exited_at.is_some_and(|at| at.elapsed() >= POST_ROOT_EXIT_GRACE)
+                if root_exited_at.is_some_and(|at| at.elapsed() >= POST_ROOT_EXIT_GRACE)
+                    && !self.job.has_live_image("steamcmd.exe")?
                 {
                     self.job.terminate_and_wait()?;
                     return Ok(WaitOutcome {
@@ -1478,6 +1557,41 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.status.code(), Some(0));
         assert!(!outcome.timed_out);
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_exit_without_live_successor_does_not_hang_the_job() {
+        // SteamCMD's updater can exit 7 while a non-SteamCMD helper keeps the
+        // job open. That helper must not pin the task in Finalizing forever.
+        let base = std::env::temp_dir().join(format!(
+            "steamserver-process-exit7-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let script = base.join("exit7-with-helper.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\nstart \"\" /b ping -n 60 127.0.0.1 >nul\r\nexit /b 7\r\n",
+        )
+        .unwrap();
+        let mut managed = ManagedChild::spawn(
+            Path::new("C:\\Windows\\System32\\cmd.exe"),
+            &base,
+            &["/d".into(), "/c".into(), script.display().to_string()],
+        )
+        .unwrap();
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            managed.wait_with_control(Arc::new(AtomicBool::new(false)), Duration::from_secs(30)),
+        )
+        .await
+        .expect("wait_with_control must not hang on a stale exit-7 job")
+        .unwrap();
+        assert_eq!(outcome.status.code(), Some(7));
+        assert!(outcome.descendants_observed);
         assert!(started.elapsed() < Duration::from_secs(15));
         let _ = std::fs::remove_dir_all(base);
     }

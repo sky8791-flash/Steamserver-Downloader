@@ -2673,6 +2673,7 @@ pub fn run() -> Result<()> {
 
     let state = state_arc.clone();
     let weak = ui.as_weak();
+    let hint_state = state_arc.clone();
     ui.on_pick_servers_root(move || {
         let Some(ui) = weak.upgrade() else { return };
         let initial = state
@@ -2681,6 +2682,7 @@ pub fn run() -> Result<()> {
             .map(|state| state.settings.servers_root(&state.paths))
             .unwrap_or_default();
         let handle = ui.as_weak();
+        let hint_state_for_pick = hint_state.clone();
         let dialog = std::thread::Builder::new()
             .name("pick-servers-root".into())
             .spawn(move || {
@@ -2688,16 +2690,24 @@ pub fn run() -> Result<()> {
                 else {
                     return;
                 };
+                let hint = hint_state_for_pick
+                    .lock()
+                    .map(|state| state.i18n.t("settings.servers_root_selected").to_string())
+                    .unwrap_or_default();
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = handle.upgrade() else { return };
                     ui.set_servers_root(picked.display().to_string().into());
-                    ui.set_settings_hint("服务端根目录已选择，正在保存。".into());
+                    ui.set_settings_hint(hint.into());
                     ui.invoke_settings_changed();
                 });
             });
         if let Err(error) = dialog {
             tracing::warn!(%error, "failed to start the server-root picker");
-            ui.set_settings_hint("无法打开目录选择窗口，请直接粘贴完整路径。".into());
+            let hint = hint_state
+                .lock()
+                .map(|state| state.i18n.t("settings.picker_failed").to_string())
+                .unwrap_or_default();
+            ui.set_settings_hint(hint.into());
         }
     });
 
@@ -2729,6 +2739,7 @@ pub fn run() -> Result<()> {
     // Settings page: pick an existing steamcmd.exe instead of typing its path.
     let state = state_arc.clone();
     let weak = ui.as_weak();
+    let hint_state = state_arc.clone();
     ui.on_pick_steamcmd_file(move || {
         let Some(ui) = weak.upgrade() else { return };
         let initial = {
@@ -2758,7 +2769,11 @@ pub fn run() -> Result<()> {
             });
         if let Err(error) = dialog {
             tracing::warn!(%error, "failed to start the file picker");
-            ui.set_settings_hint("无法打开文件选择窗口，请直接粘贴完整路径。".into());
+            let hint = hint_state
+                .lock()
+                .map(|state| state.i18n.t("settings.picker_failed").to_string())
+                .unwrap_or_default();
+            ui.set_settings_hint(hint.into());
         }
     });
 
@@ -2948,6 +2963,14 @@ pub fn run() -> Result<()> {
             if let Some(tray) = &tray_for_settings {
                 tray.update_labels(tray_labels(&state.i18n));
             }
+            // Status lines are plain strings, so they keep whatever language was
+            // active when they were written. Regenerate the ones the settings
+            // page owns; task/update progress text is re-emitted by the backend.
+            let saved_text = state.i18n.t("settings.saved").to_string();
+            ui.set_settings_hint(saved_text.into());
+            if state.staged_update.is_none() {
+                ui.set_updater_state(state.i18n.t("status.not_checked").into());
+            }
             let english = state.i18n.language() == Language::EnUs;
             if let Some(app_id) = state.selection.as_ref().map(|selection| selection.app_id) {
                 let entry = state
@@ -3081,7 +3104,7 @@ pub fn run() -> Result<()> {
                     .as_ref()
                     .is_some_and(|path| path.is_file());
             if !source_ok {
-                ui.set_settings_hint("手动模式需要有效的 steamcmd.exe 路径。".into());
+                ui.set_settings_hint(state.i18n.t("settings.manual_source_invalid").into());
                 return;
             }
             ui.set_setup_source_valid(true);
@@ -3093,7 +3116,7 @@ pub fn run() -> Result<()> {
                 .as_ref()
                 .is_none_or(|path| path.is_absolute());
             if !directory_ok {
-                ui.set_settings_hint("服务端根目录必须是绝对路径。".into());
+                ui.set_settings_hint(state.i18n.t("settings.root_must_be_absolute").into());
                 return;
             }
             ui.set_setup_directory_valid(true);

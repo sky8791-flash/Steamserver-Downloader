@@ -409,6 +409,10 @@ fn builtin(language: Language, key: &str) -> Option<&'static str> {
         "settings.proxy_hint" => "Used for version metadata, SteamCMD downloads and application updates.",
         "settings.proxy_test_success" => "Proxy test succeeded.",
         "settings.proxy_test_failed" => "Proxy test failed",
+        "settings.servers_root_selected" => "Server root selected, saving…",
+        "settings.picker_failed" => "Could not open the picker; paste the full path instead.",
+        "settings.manual_source_invalid" => "Manual mode needs a valid steamcmd.exe path.",
+        "settings.root_must_be_absolute" => "The server root must be an absolute path.",
         "settings.account_credentials" => "Account and credentials",
         "settings.save_password" => "Save password with Windows DPAPI",
         "settings.credential_hint" => "Accounts are not saved by default; the encrypted file is bound to the current Windows user.",
@@ -667,6 +671,10 @@ fn chinese(key: &str) -> Option<&'static str> {
         "settings.proxy_hint" => "同时用于版本信息、SteamCMD 下载与程序更新。",
         "settings.proxy_test_success" => "代理连接测试成功。",
         "settings.proxy_test_failed" => "代理连接测试失败",
+        "settings.servers_root_selected" => "服务端根目录已选择，正在保存。",
+        "settings.picker_failed" => "无法打开目录选择窗口，请直接粘贴完整路径。",
+        "settings.manual_source_invalid" => "手动模式需要有效的 steamcmd.exe 路径。",
+        "settings.root_must_be_absolute" => "服务端根目录必须是绝对路径。",
         "settings.account_credentials" => "账号与凭据",
         "settings.save_password" => "使用 Windows DPAPI 保存密码",
         "settings.credential_hint" => "默认不保存账号；加密文件仅绑定当前 Windows 用户。",
@@ -838,6 +846,30 @@ mod tests {
         assert_eq!(en.t("update.confirm_title"), "Update is ready");
         assert_eq!(zh.t("update.wait_task"), "等待当前任务");
         assert_eq!(en.t("update.stop_all"), "Stop all and update");
+    }
+
+    #[test]
+    fn settings_and_setup_hints_have_english_text() {
+        let zh = I18n::new("zh-CN");
+        let en = I18n::new("en-US");
+        for key in [
+            "settings.saved",
+            "settings.servers_root_selected",
+            "settings.picker_failed",
+            "settings.manual_source_invalid",
+            "settings.root_must_be_absolute",
+            "status.not_checked",
+        ] {
+            assert_ne!(zh.t(key), key, "{key} should resolve");
+            assert_ne!(en.t(key), zh.t(key), "{key} should be localized");
+            assert!(
+                !en.t(key)
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "{key} leaked Chinese text: {}",
+                en.t(key)
+            );
+        }
     }
 
     #[test]

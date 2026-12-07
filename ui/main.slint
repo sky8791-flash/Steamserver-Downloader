@@ -897,14 +897,14 @@ export component MainWindow inherits Window {
                     Rectangle { horizontal-stretch: 1; background: transparent; }
 
                     Rectangle {
-                        width: 108px;
+                        width: max(108px, pill-label.preferred-width + 24px);
                         height: 26px;
                         border-radius: 13px;
                         border-width: 1px;
                         border-color: root.queue-paused ? Skin.warn : Skin.line;
                         background: transparent;
 
-                        Text {
+                        pill-label := Text {
                             width: parent.width;
                             height: parent.height;
                             horizontal-alignment: center;
@@ -1432,6 +1432,8 @@ export component MainWindow inherits Window {
                 ScrollView {
                     x: 0px;
                     y: 0px;
+                    width: parent.width;
+                    height: parent.height;
                 VerticalLayout {
                     padding-left: 30px;
                     padding-right: 30px;
@@ -1547,7 +1549,7 @@ export component MainWindow inherits Window {
                         spacing: 12px;
                         Label {
                             text: root.labels.theme;
-                            width: 44px;
+                            min-width: 72px;
                             vertical-alignment: center;
                         }
                         Segmented {
@@ -1563,7 +1565,7 @@ export component MainWindow inherits Window {
                         spacing: 12px;
                         Label {
                             text: root.labels.language;
-                            width: 44px;
+                            min-width: 72px;
                             vertical-alignment: center;
                         }
                         Segmented {
@@ -1593,7 +1595,7 @@ export component MainWindow inherits Window {
                         spacing: 12px;
                         Label {
                             text: root.labels.update-channel;
-                            width: 64px;
+                            min-width: 96px;
                             vertical-alignment: center;
                         }
                         Segmented {
