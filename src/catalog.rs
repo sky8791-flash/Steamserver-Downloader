@@ -134,7 +134,21 @@ impl CatalogEntry {
     pub fn is_valid(&self) -> bool {
         crate::tasks::is_valid_app_id(self.app_id) && !self.name.trim().is_empty()
     }
+
+    /// The genre categories of this entry, without the generic
+    /// `dedicated-server` marker every entry carries. That marker describes the
+    /// artifact, not the game, so it cannot narrow a list of dedicated servers.
+    pub fn genres(&self) -> impl Iterator<Item = &str> {
+        self.categories
+            .iter()
+            .map(String::as_str)
+            .filter(|category| *category != GENERIC_CATEGORY)
+    }
 }
+
+/// The category every featured entry carries; it carries no information a filter
+/// could use.
+pub const GENERIC_CATEGORY: &str = "dedicated-server";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +173,11 @@ pub struct CachedMetadata {
     pub latest_build_id: Option<u64>,
     /// Unix timestamp of that build.
     pub latest_build_time: Option<i64>,
+    /// Bytes the Windows-only depots need on disk.
+    pub windows_size: Option<u64>,
+    /// Bytes of depots that do not name a platform, i.e. content Windows most
+    /// likely needs as well but the source does not attribute explicitly.
+    pub shared_size: Option<u64>,
     pub source: MetadataSource,
     pub fetched_at: u64,
     pub fetched_at_rfc3339: Option<String>,
@@ -177,6 +196,8 @@ impl Default for CachedMetadata {
             change_number: None,
             latest_build_id: None,
             latest_build_time: None,
+            windows_size: None,
+            shared_size: None,
             source: MetadataSource::Manual,
             fetched_at: 0,
             fetched_at_rfc3339: None,
@@ -468,6 +489,20 @@ impl Catalog {
         self.snapshot.all_entries()
     }
 
+    /// Every genre present in the catalog, in a stable order. The generic
+    /// `dedicated-server` marker is excluded: it is on every entry, so offering
+    /// it as a filter would narrow nothing.
+    pub fn genres(&self) -> Vec<String> {
+        let mut genres: Vec<String> = self
+            .all_entries()
+            .flat_map(CatalogEntry::genres)
+            .map(str::to_owned)
+            .collect();
+        genres.sort();
+        genres.dedup();
+        genres
+    }
+
     pub fn custom(&self) -> &[CatalogEntry] {
         &self.snapshot.custom
     }
@@ -643,6 +678,12 @@ impl Catalog {
         if info.change_number.is_some() {
             entry.change_number = info.change_number;
         }
+        if info.windows_size.is_some() {
+            entry.windows_size = info.windows_size;
+        }
+        if info.shared_size.is_some() {
+            entry.shared_size = info.shared_size;
+        }
         entry.source = MetadataSource::SteamCmdApi;
         entry.fetched_at = now;
         entry.fetched_at_rfc3339 =
@@ -657,6 +698,17 @@ impl Catalog {
         metadata
             .latest_build_id
             .map(|build| (build, metadata.latest_build_time))
+    }
+
+    /// What a Windows download of this App ID would need on disk, if the source
+    /// said enough to tell. `windows` is certain; `shared` is content without a
+    /// platform label that Windows normally needs too.
+    pub fn download_size(&self, app_id: u32) -> Option<(Option<u64>, Option<u64>)> {
+        let metadata = self.cached_metadata(app_id)?;
+        if metadata.windows_size.is_none() && metadata.shared_size.is_none() {
+            return None;
+        }
+        Some((metadata.windows_size, metadata.shared_size))
     }
 
     /// A build id that is missing or older than the cache window must be
@@ -1530,6 +1582,8 @@ mod tests {
             build_id: Some(12_426_148),
             build_time: Some(1_697_161_507),
             change_number: Some(33_485_086),
+            windows_size: None,
+            shared_size: None,
         };
         assert!(catalog.cache_app_info(&info, 1_000));
         assert_eq!(
@@ -1561,6 +1615,8 @@ mod tests {
             build_id: Some(27_075_230),
             build_time: None,
             change_number: None,
+            windows_size: None,
+            shared_size: None,
         };
         assert!(catalog.cache_app_info(&info, 500));
         catalog.save(&paths).unwrap();

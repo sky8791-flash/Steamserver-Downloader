@@ -132,6 +132,9 @@ enum BackendEvent {
     },
     /// A prepared update should start its helper once the queue has no active task.
     UpdateInstallReady,
+    /// The download-and-verify pass ended, successfully or not, so the button
+    /// accepts a new request again.
+    UpdateCheckSettled,
 }
 
 #[derive(Clone, Default)]
@@ -168,6 +171,9 @@ struct AppState {
     staged_update: Option<PathBuf>,
     /// Install the prepared update as soon as the active task and queue settle.
     pending_update_after_tasks: bool,
+    /// A download-and-verify pass is already running. Clicking the button again
+    /// must not start a second download or write a second update session.
+    update_check_in_flight: bool,
 }
 
 /// Load journals that still need an operator decision. A terminal journal is
@@ -234,6 +240,7 @@ impl AppState {
             pending_recoveries,
             staged_update: None,
             pending_update_after_tasks: false,
+            update_check_in_flight: false,
         })
     }
 
@@ -626,6 +633,14 @@ impl AppState {
             Command::CheckUpdates {
                 download: download_requested,
             } => {
+                // A second click while a download-and-verify pass is running would
+                // start another download and write a competing update session.
+                if download_requested {
+                    if self.update_check_in_flight {
+                        return Ok(());
+                    }
+                    self.update_check_in_flight = true;
+                }
                 let repository = REPOSITORY;
                 let proxy_url = self.settings.normalized_proxy_url();
                 let channel = self.settings.update_channel;
@@ -724,6 +739,9 @@ impl AppState {
                         )),
                     };
                     let _ = tx.send(event);
+                    if download {
+                        let _ = tx.send(BackendEvent::UpdateCheckSettled);
+                    }
                 });
             }
             Command::PersistSettings => {
@@ -1109,17 +1127,24 @@ fn game_model(
             },
             featured: !entry.custom,
             favorite: settings.favorites.contains(&entry.app_id),
+            verified: entry.windows_verified,
         })
         .collect();
     let model: VecModel<GameItem> = VecModel::from(rows);
     ModelRc::new(model)
 }
 
-fn visible_entries<'a>(state: &'a AppState, query: &str, filter: i32) -> Vec<&'a CatalogEntry> {
+fn visible_entries<'a>(
+    state: &'a AppState,
+    query: &str,
+    filter: i32,
+    genre: &str,
+) -> Vec<&'a CatalogEntry> {
     filter_catalog_entries(
         state.catalog.snapshot().search(query),
         filter,
         &state.settings.favorites,
+        genre,
     )
 }
 
@@ -1127,6 +1152,7 @@ fn filter_catalog_entries<'a>(
     entries: Vec<&'a CatalogEntry>,
     filter: i32,
     favorites: &std::collections::BTreeSet<u32>,
+    genre: &str,
 ) -> Vec<&'a CatalogEntry> {
     entries
         .into_iter()
@@ -1135,6 +1161,10 @@ fn filter_catalog_entries<'a>(
             2 => favorites.contains(&entry.app_id),
             _ => true,
         })
+        // An empty genre means "any". A custom entry has no genre at all, so a
+        // genre filter necessarily hides it rather than showing it under
+        // "no genre".
+        .filter(|entry| genre.is_empty() || entry.genres().any(|value| value == genre))
         .collect()
 }
 
@@ -1179,6 +1209,7 @@ fn localized_text(i18n: &I18n) -> UiText {
         filter_all: text("catalog.filter_all"),
         filter_featured: text("catalog.filter_featured"),
         filter_favorites: text("catalog.filter_favorites"),
+        genre_all: text("catalog.genre_all"),
         favorite_add: text("catalog.favorite_add"),
         favorite_remove: text("catalog.favorite_remove"),
         refresh_versions: text("action.refresh_versions"),
@@ -1341,6 +1372,7 @@ fn task_model(state: &AppState) -> ModelRc<TaskItem> {
                     .unwrap_or_else(|| "—".into())
                     .into(),
                 install_dir: task.install_dir.display().to_string().into(),
+                error: task.error.clone().unwrap_or_default().into(),
                 removable: recovery.is_none()
                     && (task.status == TaskStatus::Queued || task.status.is_terminal()),
                 // A task that still needs journal recovery is not retryable: doing
@@ -1502,7 +1534,12 @@ fn apply_window_icons() {}
 fn refresh(ui: &MainWindow, state: &AppState, log_lines: &[String], rendered_revision: &mut u64) {
     if *rendered_revision != state.revision {
         let query = ui.get_search_text();
-        let entries = visible_entries(state, &query, ui.get_catalog_filter());
+        let entries = visible_entries(
+            state,
+            &query,
+            ui.get_catalog_filter(),
+            ui.get_catalog_genre().as_str(),
+        );
         let games = game_model(&entries, &state.catalog, &state.i18n, &state.settings);
         // Replacing a model on every revision clears the ScrollView position and
         // makes the list jump while a task progresses. The query and catalog
@@ -1631,6 +1668,22 @@ fn update_selection(ui: &MainWindow, state: &mut AppState) {
             .into(),
         );
         ui.set_install_dir(selection.install_dir.display().to_string().into());
+        // The offline seed never claims a verified Windows download, so the
+        // operator has to see that this entry's anonymity is unconfirmed.
+        let verified = state
+            .catalog
+            .find(selection.app_id)
+            .is_some_and(|entry| entry.windows_verified);
+        ui.set_selected_verified(
+            state
+                .i18n
+                .t(if verified {
+                    "catalog.verified"
+                } else {
+                    "catalog.unverified"
+                })
+                .into(),
+        );
     }
     update_version_labels(ui, state);
     ui.set_can_start(state.can_start());
@@ -1671,6 +1724,54 @@ fn update_version_labels(ui: &MainWindow, state: &AppState) {
         (None, _) => state.i18n.t("version.not_installed").to_string(),
     };
     ui.set_selected_installed(installed_text.into());
+
+    // The source can name a Windows-only size, and separately a size for depots
+    // it does not label by platform. Windows normally needs both, so the honest
+    // figure is a range when both parts exist. With only the unlabelled part the
+    // lower bound would read "0 B", which tells the operator nothing.
+    let (size_text, size_note, size_disclaimer) =
+        match state.catalog.download_size(selection.app_id) {
+            Some((windows, shared)) => {
+                let certain = windows.unwrap_or(0);
+                let unlabelled = shared.unwrap_or(0);
+                let text = if unlabelled == 0 {
+                    state
+                        .i18n
+                        .format("size.exact", &[("size", &format_bytes(certain))])
+                } else if certain == 0 {
+                    state
+                        .i18n
+                        .format("size.shared_only", &[("size", &format_bytes(unlabelled))])
+                } else {
+                    state.i18n.format(
+                        "size.range",
+                        &[
+                            ("min", &format_bytes(certain)),
+                            ("max", &format_bytes(certain.saturating_add(unlabelled))),
+                        ],
+                    )
+                };
+                let note = if unlabelled > 0 && certain > 0 {
+                    state
+                        .i18n
+                        .format("size.shared_note", &[("shared", &format_bytes(unlabelled))])
+                } else {
+                    String::new()
+                };
+                // A number on screen is read as a promise unless the line next to it
+                // says otherwise, so the disclaimer travels with the figure.
+                let disclaimer = state.i18n.t("size.disclaimer").to_string();
+                (text, note, disclaimer)
+            }
+            None => (
+                state.i18n.t("size.unknown").to_string(),
+                String::new(),
+                String::new(),
+            ),
+        };
+    ui.set_selected_size(size_text.into());
+    ui.set_selected_size_note(size_note.into());
+    ui.set_selected_size_disclaimer(size_disclaimer.into());
 }
 
 fn apply_settings_from_ui(ui: &MainWindow, state: &mut AppState) -> Result<()> {
@@ -1959,6 +2060,16 @@ pub fn run() -> Result<()> {
     ui.set_updater_state(state.i18n.t("status.not_checked").into());
     ui.set_page(state.settings.last_page.min(2));
     ui.set_catalog_filter(state.settings.last_catalog_filter.clamp(0, 2));
+    ui.set_catalog_genres(
+        state
+            .catalog
+            .genres()
+            .into_iter()
+            .map(slint::SharedString::from)
+            .collect::<Vec<_>>()
+            .as_slice()
+            .into(),
+    );
     ui.set_setup_open(!state.settings.setup_complete);
     ui.set_setup_step(0);
     ui.set_setup_source_valid(
@@ -2246,6 +2357,9 @@ pub fn run() -> Result<()> {
                             }
                         }
                     }
+                    BackendEvent::UpdateCheckSettled => {
+                        state.update_check_in_flight = false;
+                    }
                 }
             }
             let lines = logs.lock().map(|lines| lines.clone()).unwrap_or_default();
@@ -2268,10 +2382,15 @@ pub fn run() -> Result<()> {
         let Some(ui) = weak.upgrade() else { return };
         let Ok(mut state) = state.lock() else { return };
         let query = ui.get_search_text().to_string();
-        let entries = visible_entries(&state, &query, ui.get_catalog_filter())
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let entries = visible_entries(
+            &state,
+            &query,
+            ui.get_catalog_filter(),
+            ui.get_catalog_genre().as_str(),
+        )
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>();
         if let Some(entry) = entries.get(index as usize) {
             state.selection = Some(state.selection_for(entry));
             state.settings.last_selected_app_id = Some(entry.app_id);
@@ -2330,7 +2449,33 @@ pub fn run() -> Result<()> {
             state.settings.last_catalog_filter = filter;
             let _ = save_settings(&state.paths.settings_file(), &state.settings);
         }
-        let entries = visible_entries(&state, &ui.get_search_text(), filter);
+        let genre = ui.get_catalog_genre();
+        let entries = visible_entries(&state, &ui.get_search_text(), filter, genre.as_str());
+        ui.set_games(game_model(
+            &entries,
+            &state.catalog,
+            &state.i18n,
+            &state.settings,
+        ));
+        state.touch();
+        ui.set_can_start(state.can_start());
+    });
+
+    let state = state_arc.clone();
+    let weak = ui.as_weak();
+    ui.on_genre_selected(move |genre| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(mut state) = state.lock() else { return };
+        // A custom entry has no genre, so a stale selection must not survive a
+        // catalog reload that removed the last entry of that genre.
+        let genre = genre.to_string();
+        ui.set_catalog_genre(genre.clone().into());
+        let entries = visible_entries(
+            &state,
+            &ui.get_search_text(),
+            ui.get_catalog_filter(),
+            &genre,
+        );
         ui.set_games(game_model(
             &entries,
             &state.catalog,
@@ -2348,7 +2493,8 @@ pub fn run() -> Result<()> {
         let Ok(mut state) = state.lock() else { return };
         let query = ui.get_search_text().to_string();
         let filter = ui.get_catalog_filter();
-        let app_id = visible_entries(&state, &query, filter)
+        let genre = ui.get_catalog_genre();
+        let app_id = visible_entries(&state, &query, filter, genre.as_str())
             .get(index as usize)
             .map(|entry| entry.app_id);
         let Some(app_id) = app_id else { return };
@@ -2363,7 +2509,7 @@ pub fn run() -> Result<()> {
         }
         state.settings = settings;
         state.touch();
-        let entries = visible_entries(&state, &query, filter);
+        let entries = visible_entries(&state, &query, filter, genre.as_str());
         ui.set_games(game_model(
             &entries,
             &state.catalog,
@@ -3020,10 +3166,15 @@ pub fn run() -> Result<()> {
         let Some(ui) = weak.upgrade() else { return };
         let Ok(mut state) = state.lock() else { return };
         let query = ui.get_search_text().to_string();
-        let entries: Vec<CatalogEntry> = visible_entries(&state, &query, ui.get_catalog_filter())
-            .into_iter()
-            .cloned()
-            .collect();
+        let entries: Vec<CatalogEntry> = visible_entries(
+            &state,
+            &query,
+            ui.get_catalog_filter(),
+            ui.get_catalog_genre().as_str(),
+        )
+        .into_iter()
+        .cloned()
+        .collect();
         let Some(entry) = entries.get(index as usize) else {
             return;
         };
@@ -3059,6 +3210,7 @@ pub fn run() -> Result<()> {
     let weak = ui.as_weak();
     ui.on_setup_back(move || {
         if let Some(ui) = weak.upgrade() {
+            ui.set_setup_hint("".into());
             ui.set_setup_step((ui.get_setup_step() - 1).max(0));
         }
     });
@@ -3068,7 +3220,7 @@ pub fn run() -> Result<()> {
         let Some(ui) = weak.upgrade() else { return };
         let Ok(mut state) = state.lock() else { return };
         if let Err(error) = apply_settings_from_ui(&ui, &mut state) {
-            ui.set_settings_hint(redact(&format!("{error:#}")).into());
+            ui.set_setup_hint(redact(&format!("{error:#}")).into());
             return;
         }
         // The first-run overlay is part of the main window's UI tree. It is
@@ -3078,6 +3230,7 @@ pub fn run() -> Result<()> {
         state.settings.setup_complete = true;
         let save_error = save_settings(&state.paths.settings_file(), &state.settings).err();
         ui.set_setup_open(false);
+        ui.set_setup_hint("".into());
         let message = match save_error {
             Some(error) => format!("设置保存失败：{error}"),
             None => state.i18n.t("settings.saved").to_string(),
@@ -3093,7 +3246,7 @@ pub fn run() -> Result<()> {
         let step = ui.get_setup_step();
         let Ok(mut state) = state.lock() else { return };
         if let Err(error) = apply_settings_from_ui(&ui, &mut state) {
-            ui.set_settings_hint(redact(&format!("{error:#}")).into());
+            ui.set_setup_hint(redact(&format!("{error:#}")).into());
             return;
         }
         if step == 1 {
@@ -3104,7 +3257,7 @@ pub fn run() -> Result<()> {
                     .as_ref()
                     .is_some_and(|path| path.is_file());
             if !source_ok {
-                ui.set_settings_hint(state.i18n.t("settings.manual_source_invalid").into());
+                ui.set_setup_hint(state.i18n.t("settings.manual_source_invalid").into());
                 return;
             }
             ui.set_setup_source_valid(true);
@@ -3116,11 +3269,12 @@ pub fn run() -> Result<()> {
                 .as_ref()
                 .is_none_or(|path| path.is_absolute());
             if !directory_ok {
-                ui.set_settings_hint(state.i18n.t("settings.root_must_be_absolute").into());
+                ui.set_setup_hint(state.i18n.t("settings.root_must_be_absolute").into());
                 return;
             }
             ui.set_setup_directory_valid(true);
         }
+        ui.set_setup_hint("".into());
         ui.set_setup_step((step + 1).min(3));
         state.touch();
     });
@@ -3330,18 +3484,62 @@ mod tests {
         let mut favorites = BTreeSet::new();
         favorites.insert(favorite_id);
 
-        let featured = filter_catalog_entries(all.clone(), 1, &favorites);
+        let featured = filter_catalog_entries(all.clone(), 1, &favorites, "");
         assert!(!featured.is_empty());
         assert!(featured.iter().all(|entry| !entry.custom));
 
-        let selected = filter_catalog_entries(all.clone(), 2, &favorites);
+        let selected = filter_catalog_entries(all.clone(), 2, &favorites, "");
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].app_id, favorite_id);
 
         assert_eq!(
-            filter_catalog_entries(all.clone(), 0, &favorites).len(),
+            filter_catalog_entries(all.clone(), 0, &favorites, "").len(),
             all.len()
         );
+    }
+
+    #[test]
+    fn genre_filter_narrows_and_never_offers_the_generic_marker() {
+        let catalog = Catalog::default();
+        let all = catalog.all_entries().collect::<Vec<_>>();
+        let favorites = BTreeSet::new();
+
+        // `dedicated-server` is on every entry, so it must not appear as a filter
+        // and must never narrow the list.
+        let genres = catalog.genres();
+        assert!(!genres.iter().any(|genre| genre == "dedicated-server"));
+        assert!(!genres.is_empty());
+        assert_eq!(
+            filter_catalog_entries(all.clone(), 0, &favorites, "dedicated-server").len(),
+            0
+        );
+
+        for genre in &genres {
+            let narrowed = filter_catalog_entries(all.clone(), 0, &favorites, genre);
+            assert!(!narrowed.is_empty(), "{genre} matched nothing");
+            assert!(
+                narrowed
+                    .iter()
+                    .all(|entry| entry.genres().any(|value| value == genre)),
+                "{genre} matched an entry without that genre"
+            );
+            assert!(
+                narrowed.len() < all.len(),
+                "{genre} did not narrow the list"
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_entry_has_no_genre_and_a_genre_filter_hides_it() {
+        let entry = CatalogEntry::manual(999_999, "Custom");
+        let favorites = BTreeSet::new();
+        let entries = vec![&entry];
+        assert_eq!(
+            filter_catalog_entries(entries.clone(), 0, &favorites, "").len(),
+            1
+        );
+        assert!(filter_catalog_entries(entries, 0, &favorites, "射击").is_empty());
     }
 
     #[test]

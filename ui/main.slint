@@ -13,6 +13,10 @@ export struct GameItem {
     version: string,
     featured: bool,
     favorite: bool,
+    // Whether anyone has confirmed this entry downloads anonymously on Windows.
+    // The offline seed never claims this, so it must stay visible as "unverified"
+    // rather than silently implying a tested path.
+    verified: bool,
 }
 
 export struct TaskItem {
@@ -22,6 +26,8 @@ export struct TaskItem {
     status: string,
     progress: string,
     install-dir: string,
+    // Why the task ended, shown on the row so a failure never needs the log file.
+    error: string,
     removable: bool,
     retryable: bool,
     recovery-required: bool,
@@ -71,6 +77,7 @@ export struct UiText {
     filter-all: string,
     filter-featured: string,
     filter-favorites: string,
+    genre-all: string,
     favorite-add: string,
     favorite-remove: string,
     refresh-versions: string,
@@ -297,12 +304,13 @@ component Action inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
     in property <bool> quiet;
+    in property <bool> compact;
     in property <bool> enabled: true;
 
     callback clicked;
 
     height: 34px;
-    min-width: max(64px, label-row.min-width);
+    min-width: max(root.compact ? 40px : 64px, label-row.min-width);
     horizontal-stretch: 0;
     border-radius: 5px;
     border-width: 1px;
@@ -310,8 +318,8 @@ component Action inherits Rectangle {
     background: root.primary ? Skin.accent : (root.quiet ? transparent : Skin.surface);
 
     label-row := HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
+        padding-left: root.compact ? 8px : 16px;
+        padding-right: root.compact ? 8px : 16px;
         alignment: center;
 
         Text {
@@ -533,6 +541,44 @@ component NavItem inherits Rectangle {
     }
 }
 
+// 分类标签：单选，选中项用强调色描边；「全部」以外的值来自 catalog 的 genres()。
+component GenreChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+
+    callback clicked;
+
+    height: 26px;
+    width: max(44px, chip-label.preferred-width + 20px);
+    horizontal-stretch: 0;
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: root.active ? Skin.accent : Skin.line;
+    background: root.active ? Skin.accent-soft : transparent;
+
+    states [
+        hover when chip-touch.has-hover && !root.active : {
+            background: Skin.hover;
+        }
+    ]
+
+    chip-label := Text {
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.text;
+        color: root.active ? Skin.ink : Skin.ink-2;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 400;
+    }
+
+    chip-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 // 恢复选项：整行可选，悬停时在面板底部的说明区显示后果。
 component RecoveryChoice inherits Rectangle {
     in property <string> title;
@@ -682,12 +728,19 @@ export component MainWindow inherits Window {
     in-out property <int> page: 0;
     in-out property <string> search-text;
     in-out property <int> catalog-filter: 0;
+    // Empty string means "any genre".
+    in-out property <string> catalog-genre;
+    in-out property <[string]> catalog-genres;
     in-out property <string> manual-app-id;
     in-out property <string> selected-name: "请选择服务端";
     in-out property <string> selected-app-id: "—";
     in-out property <string> selected-login-hint: "—";
     in-out property <string> selected-version: "最新版本：尚未获取";
     in-out property <string> selected-installed: "本地未安装";
+    in-out property <string> selected-size;
+    in-out property <string> selected-size-note;
+    in-out property <string> selected-size-disclaimer;
+    in-out property <string> selected-verified;
     in-out property <string> install-dir;
     in-out property <string> steamcmd-path: "尚未配置 SteamCMD";
     in-out property <string> queue-state: "队列空闲";
@@ -740,6 +793,7 @@ export component MainWindow inherits Window {
     in-out property <int> setup-step: 0;
     in-out property <bool> setup-source-valid: true;
     in-out property <bool> setup-directory-valid: true;
+    in-out property <string> setup-hint;
     in-out property <UiText> labels;
     in-out property <[GameItem]> games;
     in-out property <[TaskItem]> tasks;
@@ -750,6 +804,7 @@ export component MainWindow inherits Window {
     callback stop-download();
     callback nav(int);
     callback search-changed(string);
+    callback genre-selected(string);
     callback toggle-favorite(int);
     callback manual-app-id-changed(string);
     callback browse-install-dir();
@@ -927,7 +982,7 @@ export component MainWindow inherits Window {
                 x: 0px;
                 y: 78px;
                 width: parent.width;
-                height: parent.height - 206px;
+                height: parent.height - 234px;
                 background: transparent;
 
                 HorizontalLayout {
@@ -959,6 +1014,42 @@ export component MainWindow inherits Window {
                         current-index <=> root.catalog-filter;
                         selected(index) => {
                             root.search-changed(root.search-text);
+                        }
+                    }
+
+                    // 分类来自 catalog 的 genres()，数量不定且多于三个。目录列只有
+                    // 320px，一行放不下；横向滚动会把后半段标签藏起来，所以拆成
+                    // 两行，让每个分类都看得见。
+                    if root.catalog-genres.length > 0 : VerticalLayout {
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            height: 26px;
+
+                            GenreChip {
+                                text: root.labels.genre-all;
+                                active: root.catalog-genre == "";
+                                clicked => { root.genre-selected(""); }
+                            }
+                            for genre[i] in root.catalog-genres : GenreChip {
+                                // 第一行连同「全部分类」一起装前一半。
+                                visible: i < (root.catalog-genres.length + 1) / 2;
+                                text: genre;
+                                active: root.catalog-genre == genre;
+                                clicked => { root.genre-selected(genre); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            height: 26px;
+
+                            for genre[i] in root.catalog-genres : GenreChip {
+                                visible: i >= (root.catalog-genres.length + 1) / 2;
+                                text: genre;
+                                active: root.catalog-genre == genre;
+                                clicked => { root.genre-selected(genre); }
+                            }
                         }
                     }
 
@@ -1025,6 +1116,17 @@ export component MainWindow inherits Window {
                                         color: Skin.ink-3;
                                         font-size: 11px;
                                         overflow: elide;
+                                    }
+                                    // 未在 Windows 上实测过匿名下载的条目标一个弱化的
+                                    // 问号；离线种子全部如此，所以它必须是低调的。
+                                    if !game.verified : Text {
+                                        x: parent.width - (game.featured ? 60px : 84px) + 14px;
+                                        y: 26px;
+                                        width: 12px;
+                                        text: "?";
+                                        color: Skin.ink-3;
+                                        font-size: 11px;
+                                        horizontal-alignment: center;
                                     }
 
                                     row-touch := TouchArea {
@@ -1118,9 +1220,17 @@ export component MainWindow inherits Window {
                 }
 
                 // 右：安装详情
-                VerticalLayout {
+                detail := Rectangle {
                     width: page-download.width - 410px;
-                    spacing: 10px;
+
+                    ScrollView {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height - 50px;
+
+                        VerticalLayout {
+                            spacing: 10px;
 
                     Text {
                         text: root.selected-name;
@@ -1142,6 +1252,29 @@ export component MainWindow inherits Window {
                     Hint {
                         text: root.selected-installed;
                         height: 16px;
+                    }
+                    Hint {
+                        text: root.selected-size;
+                        height: 16px;
+                        overflow: elide;
+                    }
+                    if root.selected-size-note != "" : Hint {
+                        text: root.selected-size-note;
+                        height: 16px;
+                        overflow: elide;
+                        color: Skin.ink-3;
+                    }
+                    // 预估值必须自带说明：屏幕上出现数字就会被当成承诺。
+                    if root.selected-size-disclaimer != "" : Hint {
+                        text: root.selected-size-disclaimer;
+                        height: 30px;
+                        wrap: word-wrap;
+                        color: Skin.ink-3;
+                    }
+                    if root.selected-verified != "" : Hint {
+                        text: root.selected-verified;
+                        height: 16px;
+                        overflow: elide;
                     }
 
                     Rectangle { height: 6px; background: transparent; }
@@ -1234,10 +1367,15 @@ export component MainWindow inherits Window {
                         vertical-alignment: top;
                         overflow: elide;
                     }
+                        }
+                    }
 
-                    Rectangle { vertical-stretch: 1; background: transparent; }
-
+                    // 主动作条固定在右栏底部：窗口再小也不会被详情内容挤出可视区。
                     HorizontalLayout {
+                        x: 0px;
+                        y: parent.height - 42px;
+                        width: parent.width;
+                        height: 34px;
                         spacing: 8px;
                         alignment: end;
 
@@ -1262,7 +1400,7 @@ export component MainWindow inherits Window {
                 x: 0px;
                 y: 78px;
                 width: parent.width;
-                height: parent.height - 206px;
+                height: parent.height - 234px;
                 background: transparent;
 
                 VerticalLayout {
@@ -1311,7 +1449,7 @@ export component MainWindow inherits Window {
                             spacing: 2px;
 
                             for task[i] in root.tasks : Rectangle {
-                                height: 52px;
+                                height: 64px;
                                 border-radius: 4px;
                                 background: transparent;
 
@@ -1324,24 +1462,27 @@ export component MainWindow inherits Window {
                                 Text {
                                     x: 12px;
                                     y: 9px;
-                                    width: parent.width - 260px;
+                                    width: parent.width - 300px;
                                     text: task.name;
                                     color: Skin.ink;
                                     font-size: 12px;
                                     font-weight: 600;
                                     overflow: elide;
                                 }
+                                // 有失败原因时第二行显示原因，否则显示路径。
                                 Text {
                                     x: 12px;
                                     y: 28px;
-                                    width: parent.width - 260px;
-                                    text: "App " + task.app-id + "   " + task.install-dir;
-                                    color: Skin.ink-3;
+                                    width: parent.width - 300px;
+                                    text: task.error != ""
+                                        ? task.error
+                                        : "App " + task.app-id + "   " + task.install-dir;
+                                    color: task.error != "" ? Skin.bad : Skin.ink-3;
                                     font-size: 11px;
                                     overflow: elide;
                                 }
                                 Text {
-                                    x: parent.width - 236px;
+                                    x: parent.width - 288px;
                                     y: 9px;
                                     width: 92px;
                                     text: task.status;
@@ -1350,7 +1491,7 @@ export component MainWindow inherits Window {
                                     horizontal-alignment: right;
                                 }
                                 Text {
-                                    x: parent.width - 236px;
+                                    x: parent.width - 288px;
                                     y: 28px;
                                     width: 92px;
                                     text: task.progress;
@@ -1363,8 +1504,8 @@ export component MainWindow inherits Window {
                                 task-touch := TouchArea { }
 
                                 if task.recovery-required : HorizontalLayout {
-                                    x: parent.width - 140px;
-                                    width: 132px;
+                                    x: parent.width - 188px;
+                                    width: 180px;
                                     height: parent.height;
                                     spacing: 4px;
                                     alignment: end;
@@ -1376,8 +1517,8 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 if !task.recovery-required : HorizontalLayout {
-                                    x: parent.width - 140px;
-                                    width: 132px;
+                                    x: parent.width - 188px;
+                                    width: 180px;
                                     height: parent.height;
                                     spacing: 4px;
                                     alignment: end;
@@ -1385,16 +1526,19 @@ export component MainWindow inherits Window {
                                     if task.log-available : Action {
                                         text: root.labels.logs;
                                         quiet: true;
+                                        compact: true;
                                         clicked => { root.open-task-log(i); }
                                     }
                                     if task.retryable : Action {
                                         text: root.labels.retry;
                                         quiet: true;
+                                        compact: true;
                                         clicked => { root.retry-task(i); }
                                     }
                                     if task.removable : Action {
                                         text: root.labels.remove;
                                         quiet: true;
+                                        compact: true;
                                         clicked => { root.remove-task(i); }
                                     }
                                 }
@@ -1426,7 +1570,7 @@ export component MainWindow inherits Window {
                 x: 0px;
                 y: 78px;
                 width: parent.width;
-                height: parent.height - 206px;
+                height: parent.height - 234px;
                 background: transparent;
 
                 ScrollView {
@@ -1549,8 +1693,9 @@ export component MainWindow inherits Window {
                         spacing: 12px;
                         Label {
                             text: root.labels.theme;
-                            min-width: 72px;
+                            width: 96px;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
                         Segmented {
                             width: 300px;
@@ -1565,8 +1710,9 @@ export component MainWindow inherits Window {
                         spacing: 12px;
                         Label {
                             text: root.labels.language;
-                            min-width: 72px;
+                            width: 96px;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
                         Segmented {
                             width: 300px;
@@ -1595,8 +1741,9 @@ export component MainWindow inherits Window {
                         spacing: 12px;
                         Label {
                             text: root.labels.update-channel;
-                            min-width: 96px;
+                            width: 96px;
                             vertical-alignment: center;
+                            overflow: elide;
                         }
                         Segmented {
                             width: 240px;
@@ -1637,9 +1784,9 @@ export component MainWindow inherits Window {
             // ---------- 底部状态与日志 ----------
             Rectangle {
                 x: 0px;
-                y: parent.height - 128px;
+                y: parent.height - 156px;
                 width: parent.width;
-                height: 128px;
+                height: 156px;
                 background: Skin.canvas;
 
                 VerticalLayout {
@@ -1701,18 +1848,38 @@ export component MainWindow inherits Window {
                         border-radius: 5px;
                         background: Skin.sunken;
 
-                        Text {
+                        if root.log-lines.length == 0 : Text {
                             x: 12px;
                             width: parent.width - 24px;
                             height: parent.height;
                             vertical-alignment: center;
-                            text: root.log-lines.length > 0
-                                ? root.log-lines[root.log-lines.length - 1]
-                                : root.labels.no-logs;
-                            color: Skin.ink-2;
+                            text: root.labels.no-logs;
+                            color: Skin.ink-3;
                             font-family: "Consolas";
                             font-size: 11px;
                             overflow: elide;
+                        }
+
+                        // 只显示尾部若干行：区域高度固定，行数按高度排布，
+                        // 旧行在顶部被裁掉，最新输出始终贴着底边。
+                        VerticalLayout {
+                            x: 12px;
+                            y: 0px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 2px;
+                            alignment: end;
+
+                            for line[i] in root.log-lines : Text {
+                                horizontal-alignment: left;
+                                text: line;
+                                color: i == root.log-lines.length - 1 ? Skin.ink : Skin.ink-3;
+                                font-family: "Consolas";
+                                font-size: 11px;
+                                overflow: elide;
+                            }
                         }
                     }
                 }
@@ -1727,6 +1894,11 @@ export component MainWindow inherits Window {
         height: parent.height;
         background: #00000066;
 
+        // 点击遮罩等于取消：安装更新必须由明确选项触发。
+        TouchArea {
+            clicked => { root.update-confirm-open = false; }
+        }
+
         Rectangle {
             x: (parent.width - 440px) / 2;
             y: (parent.height - 232px) / 2;
@@ -1736,6 +1908,26 @@ export component MainWindow inherits Window {
             border-width: 1px;
             border-color: Skin.line;
             border-radius: 6px;
+            forward-focus: update-confirm-scope;
+
+            // 面板本体吞掉点击，避免误触遮罩而关闭。
+            TouchArea { }
+
+            update-confirm-scope := FocusScope {
+                x: 0;
+                y: 0;
+                width: 0;
+                height: 0;
+                focus-on-click: false;
+                focus-on-tab-navigation: false;
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.update-confirm-open = false;
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
 
             VerticalLayout {
                 padding: 24px;
@@ -2178,6 +2370,19 @@ export component MainWindow inherits Window {
                         placeholder-text: root.labels.root-placeholder;
                     }
                     Action { text: root.labels.choose; clicked => { root.pick-servers-root(); } }
+                }
+
+                // 向导层的校验失败提示：没有它，被拦下的用户看不到任何原因。
+                Text {
+                    text: root.setup-step == 1 || root.setup-step == 2
+                        ? root.setup-hint
+                        : "";
+                    color: Skin.bad;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    height: 34px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
 
                 Rectangle { height: 4px; background: transparent; }

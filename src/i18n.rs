@@ -389,6 +389,15 @@ fn builtin(language: Language, key: &str) -> Option<&'static str> {
         "version.local_current" => "Local build {build} · up to date",
         "version.local" => "Local build {build}",
         "version.not_installed" => "Not installed locally",
+        "catalog.genre_all" => "Any genre",
+        "catalog.verified" => "Verified on Windows",
+        "catalog.unverified" => "Not verified on Windows — the offline list may be out of date",
+        "size.unknown" => "Download size not fetched yet (use Refresh versions)",
+        "size.exact" => "Estimated {size} on disk",
+        "size.range" => "Estimated {min} to {max} on disk",
+        "size.shared_only" => "Estimated {size} on disk (the source does not label it by platform)",
+        "size.shared_note" => "includes {shared} of content the source does not label by platform",
+        "size.disclaimer" => "An estimate from Steam's public metadata, not a guarantee. SteamCMD decides what is actually written.",
         "settings.language" => "Language",
         "settings.theme" => "Theme",
         "settings.theme.system" => "Follow Windows",
@@ -651,6 +660,15 @@ fn chinese(key: &str) -> Option<&'static str> {
         "version.local_current" => "本地 build {build} · 已是最新",
         "version.local" => "本地 build {build}",
         "version.not_installed" => "本地未安装",
+        "catalog.genre_all" => "全部分类",
+        "catalog.verified" => "已在 Windows 上实测",
+        "catalog.unverified" => "未在 Windows 上实测：离线清单可能已过期",
+        "size.unknown" => "下载体积：尚未获取（点「刷新版本」）",
+        "size.exact" => "预估 {size} 磁盘空间",
+        "size.range" => "预估 {min} 到 {max} 磁盘空间",
+        "size.shared_only" => "预估 {size} 磁盘空间（来源未标注平台）",
+        "size.shared_note" => "其中 {shared} 是来源未标注平台的内容",
+        "size.disclaimer" => "预估值，来自 Steam 公开元数据，不是承诺；实际写入以 SteamCMD 为准。",
         "settings.language" => "语言",
         "settings.theme" => "主题",
         "settings.theme.system" => "跟随 Windows",
@@ -879,6 +897,42 @@ mod tests {
         assert_eq!(Language::from_code("en-GB"), Language::EnUs);
         assert_eq!(Language::from_code("zh-TW"), Language::ZhCn);
         assert_eq!(Language::from_code("unknown"), Language::ZhCn);
+    }
+
+    /// Every string that can put a byte count on screen has to read as an
+    /// estimate, and the disclaimer has to exist in both languages. A figure
+    /// without that framing is read as a promise the app cannot keep.
+    #[test]
+    fn every_size_string_is_framed_as_an_estimate() {
+        let zh = I18n::new("zh-CN");
+        let en = I18n::new("en-US");
+        for key in ["size.exact", "size.range", "size.shared_only"] {
+            assert_ne!(zh.t(key), key, "{key} should resolve");
+            assert_ne!(en.t(key), zh.t(key), "{key} should be localized");
+            assert!(
+                zh.t(key).contains("预估"),
+                "{key} must say it is an estimate: {}",
+                zh.t(key)
+            );
+            assert!(
+                en.t(key).to_lowercase().contains("estimated"),
+                "{key} must say it is an estimate: {}",
+                en.t(key)
+            );
+        }
+        for key in ["size.disclaimer", "size.shared_note", "size.unknown"] {
+            assert_ne!(zh.t(key), key, "{key} should resolve");
+            assert_ne!(en.t(key), zh.t(key), "{key} should be localized");
+            assert!(
+                !en.t(key)
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "{key} leaked Chinese text: {}",
+                en.t(key)
+            );
+        }
+        assert!(zh.t("size.disclaimer").contains("不是承诺"));
+        assert!(en.t("size.disclaimer").contains("not a guarantee"));
     }
 
     #[test]

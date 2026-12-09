@@ -12,6 +12,11 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+/// Minimum percentage movement before `update_progress` rewrites `tasks.json`.
+/// SteamCMD prints a progress line per chunk; persisting each one turned a large
+/// download into a continuous write+fsync stream for no visible gain.
+const PROGRESS_PERSIST_STEP: f32 = 0.5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -782,6 +787,11 @@ impl TaskQueue {
     /// `last_progress_at` (the backend stamps it from the same clock it reports
     /// against); the queue never rewrites the supplied values, so what is shown
     /// to the operator is exactly what the backend reported.
+    ///
+    /// SteamCMD emits one progress line per chunk, so the in-memory value always
+    /// advances but the file is only rewritten when the operator could notice a
+    /// difference: a changed percentage, or a first/last sample. Without this the
+    /// queue wrote and fsynced the whole `tasks.json` for every single line.
     pub fn update_progress(
         &mut self,
         id: &str,
@@ -796,6 +806,19 @@ impl TaskQueue {
             .ok_or_else(|| QueueError::TaskNotFound(id.to_string()))?;
         if !self.snapshot.tasks[index].status.is_active() {
             return Err(QueueError::TaskNotActive(id.to_string()));
+        }
+        let previous = &self.snapshot.tasks[index].progress;
+        let percent_changed = match (previous.percent, progress.percent) {
+            (Some(before), Some(after)) => (after - before).abs() >= PROGRESS_PERSIST_STEP,
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        };
+        let bytes_changed = previous.downloaded_bytes != progress.downloaded_bytes
+            || previous.total_bytes != progress.total_bytes
+            || previous.speed_bytes_per_second != progress.speed_bytes_per_second;
+        if !percent_changed && !bytes_changed {
+            self.snapshot.tasks[index].progress = progress;
+            return Ok(());
         }
         let before = self.snapshot.clone();
         self.snapshot.tasks[index].progress = progress;
@@ -1403,6 +1426,35 @@ mod tests {
         };
         queue.update_progress("a", progress.clone(), 21).unwrap();
         assert_eq!(queue.snapshot().find("a").unwrap().progress, progress);
+    }
+
+    #[test]
+    fn sub_step_progress_advances_memory_without_rewriting_the_file() {
+        let temp = TempDir::new();
+        let path = temp.0.join("tasks.json");
+        let mut queue = queue(&path);
+        queue.enqueue(task("a", 1)).unwrap();
+        queue.start_next(20).unwrap();
+        let sample = |percent: f32| TaskProgress {
+            percent: Some(percent),
+            phase: "downloading".into(),
+            downloaded_bytes: Some(1_000),
+            total_bytes: Some(10_000),
+            speed_bytes_per_second: Some(500),
+            ..TaskProgress::default()
+        };
+        queue.update_progress("a", sample(10.0), 21).unwrap();
+        let persisted = fs::read_to_string(&path).unwrap();
+
+        // Same bytes and a movement below the step: memory advances, disk does not.
+        queue.update_progress("a", sample(10.1), 22).unwrap();
+        assert_eq!(queue.snapshot().find("a").unwrap().progress, sample(10.1));
+        assert_eq!(fs::read_to_string(&path).unwrap(), persisted);
+
+        // A visible step still reaches disk, so a crash keeps a recent percentage.
+        queue.update_progress("a", sample(11.0), 23).unwrap();
+        assert_ne!(fs::read_to_string(&path).unwrap(), persisted);
+        assert_eq!(queue.snapshot().find("a").unwrap().progress, sample(11.0));
     }
 
     #[test]
