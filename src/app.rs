@@ -2060,16 +2060,18 @@ pub fn run() -> Result<()> {
     ui.set_updater_state(state.i18n.t("status.not_checked").into());
     ui.set_page(state.settings.last_page.min(2));
     ui.set_catalog_filter(state.settings.last_catalog_filter.clamp(0, 2));
-    ui.set_catalog_genres(
-        state
-            .catalog
-            .genres()
-            .into_iter()
-            .map(slint::SharedString::from)
-            .collect::<Vec<_>>()
-            .as_slice()
-            .into(),
-    );
+    // 两行分类各自绑自己的数组：Slint 里 visible:false 的元素仍占布局
+    // 空间，用一个数组按下标分行会把第二行整体挤到隐藏标签之后。
+    let genres: Vec<slint::SharedString> = state
+        .catalog
+        .genres()
+        .into_iter()
+        .map(slint::SharedString::from)
+        .collect();
+    let (first, second) = genres.split_at(genres.len().div_ceil(2));
+    ui.set_catalog_genres(genres.as_slice().into());
+    ui.set_catalog_genres_first(first.into());
+    ui.set_catalog_genres_second(second.into());
     ui.set_setup_open(!state.settings.setup_complete);
     ui.set_setup_step(0);
     ui.set_setup_source_valid(
