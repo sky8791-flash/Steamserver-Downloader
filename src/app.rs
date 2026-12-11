@@ -2017,6 +2017,16 @@ pub fn run() -> Result<()> {
     if expired_logs > 0 {
         tracing::info!(count = expired_logs, "removed expired task logs");
     }
+    // A successful update leaves its helper's old image next to the program
+    // file; only a launch without that process can delete it.
+    let removed_backups = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        .map(|dir| crate::updater::cleanup_stale_backups(&dir))
+        .unwrap_or(0);
+    if removed_backups > 0 {
+        tracing::info!(count = removed_backups, "removed stale update backups");
+    }
     let mut state = AppState::initialize(paths.clone())?;
     if fresh_install {
         state.settings.setup_complete = false;

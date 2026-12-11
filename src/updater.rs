@@ -722,18 +722,29 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
 }
 
 fn replace_existing_file(source: &Path, target: &Path) -> Result<(), UpdateError> {
+    // The backup name must be unique per replace. A fixed ".exe.old" name
+    // collides with the helper's own running image: after the first replace
+    // the helper lives inside that file, so deleting it (and every later
+    // REPLACE_EXISTING rename onto it) fails with ACCESS_DENIED forever. That
+    // exact collision broke the v0.1.4 rollback on real hardware.
     let backup = target.with_extension(format!(
-        "{}.old",
+        "{}.{}.old",
         target
             .extension()
             .and_then(|value| value.to_str())
-            .unwrap_or("exe")
+            .unwrap_or("exe"),
+        uuid::Uuid::new_v4()
     ));
     let mut had_old = false;
     match rename_with_retry(target, &backup) {
         Ok(()) => had_old = true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            let message = format!(
+                "rollback/move of current exe {target:?} to {backup:?} failed after retries: {error}"
+            );
+            return Err(UpdateError::Helper(message));
+        }
     }
     if let Err(error) = rename_with_retry(source, target) {
         // Restore the old file. If that also fails, the backup is the only
@@ -746,12 +757,36 @@ fn replace_existing_file(source: &Path, target: &Path) -> Result<(), UpdateError
                 "failed to publish {target:?} and to restore its backup {backup:?}: {error}"
             )));
         }
-        return Err(error.into());
+        return Err(UpdateError::Helper(format!(
+            "publishing {target:?} from {source:?} failed after retries: {error}"
+        )));
     }
     if had_old {
         let _ = fs::remove_file(&backup);
     }
     Ok(())
+}
+
+/// The replaced executable's former image cannot be deleted while the update
+/// helper still runs from it, so every successful update leaves one backup
+/// behind next to the program file. Once no process runs from it (always true
+/// for the next main-process launch) it is pure garbage.
+pub fn cleanup_stale_backups(exe_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(exe_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("Steamserver-Downloader.exe.")
+            && name.ends_with(".old")
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// A freshly terminated process or an antivirus scan can hold an image handle

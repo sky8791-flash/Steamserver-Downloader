@@ -1,6 +1,6 @@
 # 实施状态
 
-更新：2026-12-12（v0.1.4）
+更新：2026-12-12（v0.1.5）
 
 本文是“现在完成到什么程度”的权威入口。`architecture.md` 描述设计边界与约束，
 不把临时修复写成架构；`fix-history.md` 按时间倒序保留故障、根因和验证过程。
@@ -17,7 +17,7 @@
 - 本轮（2026-12-12）只做了代码核对、单测、Clippy 和 Release 构建，没有启动 GUI；2026-12-07
   之后新增或调整的界面（设置页滚动、语言切换文案、类型两行标签、体积提示、任务错误行）
   仍需真实窗口复验。
-- 未完成：真实 GitHub Release 更新链路（端到端）、普通桌面会话托盘菜单点击、2026-12-07 之后界面的
+- 未完成：更新时配置冲突场景与异常退出后恢复、普通桌面会话托盘菜单点击、2026-12-07 之后界面的
   真实窗口复验，以及两项专项单测（启动过滤 Completed journal、恢复队列写失败时保留 journal）。
   这些项目不以“代码已写”或“单元测试通过”代替真机验收。
 - 暂缓：账号登录 + Steam Guard（需真实账号凭据，按用户决定暂缓）、干净 Windows 运行库
@@ -37,10 +37,11 @@
 - `29401cf` / `c0f68b0`：版本提升到 v0.1.2 / v0.1.3。
 - `68b3329`：重写根目录 `README.md`。
 
-本轮（2026-12-12 晚）补充两项真机验收并修复 `installer.rs` 更新路径的配置保护时机问题
-（详见 fix-history.md 第九轮）：1 万行日志交互验收，以及 fake SteamCMD 触发的本地
-「已安装 → 更新」流程（Finalizing → 配置保护 → switch → publish → `.previous` 清理 →
-completed，`.previous` 删除已核对）。`fmt --check`、Clippy 与全量测试通过。
+本轮（2026-12-12 晚）补充四项真机验收并修复三处更新链路真机 bug（详见 fix-history.md
+第九、十轮）：1 万行日志交互；配置保护读取时机；真实 GitHub Release 升级
+（v0.1.3 → v0.1.4、v0.1.4-fixed → v0.1.5 两次，配置与收藏逐字段保留）；健康检查失败
+回滚（`rolled_back`、EXE 哈希还原、备份按设计保留）。`fmt --check`、Clippy 与
+全量测试（173 passed）通过。
 
 2026-12-12 实测：`fmt`、`check`、Clippy、`cargo test`（172 passed）和 Release 构建全部通过；
 版本为 v0.1.3。未补造截图或真机结论，相关缺口继续保留 `[ ]`。
@@ -245,11 +246,18 @@ Release ZIP 冒烟            → 解压后首启正常；新关闭确认弹窗�
 - [ ]（降级口径）私有 Beta 真机下载实测暂缓：降级为验证“Beta 密码只经 stdin、不写命令行、
       不落盘、日志脱敏”的代码链路与单元测试，不覆盖真机提示交互。
 - [x] 停止后 Job Object 内无残留子进程（真实 steamcmd 启动后触发 stop，残留进程为 0）。
-- [ ] 更新时配置保留、异常退出后恢复、`.previous` 清理。2026-12-12 用 fake SteamCMD 完成
-      本地「已安装 → 更新」流程实测（Finalizing → 配置保护 → switch → publish → completed，
-      `.previous` 删除已核对）；该流程曾暴露配置保护读取时机 bug，已修复（见 fix-history.md）。
-      配置内容实际保留/冲突场景仍待真实样本。
-- [ ] 更新助手替换 EXE、健康检查与失败回滚的端到端链路；真实 Release 查询、下载与 SHA-256 校验已通过，helper 成功/回滚分支有单测，2026-12-06 失败回滚探针已有会话记录，成功升级和真实 Release 端到端实测仍缺。
+- [ ]（部分完成）更新时配置保留、异常退出后恢复、`.previous` 清理。2026-12-12 用 fake SteamCMD
+      完成「已安装 → 更新」流程实测（Finalizing → 配置保护 → switch → publish → completed，
+      `.previous` 删除已核对），该流程曾暴露配置保护读取时机 bug，已修复；真实 Release 升级
+      后 settings.json（语言、收藏）逐字段核对保留（见下一条）。异常退出后的任务恢复与
+      配置冲突场景（受保护文件内容不同）仍待真实样本。
+- [x] 更新助手替换 EXE、健康检查与失败回滚的端到端链路。2026-12-12 以真实 GitHub Release
+      完成：v0.1.3 → v0.1.4 与 v0.1.4-fixed → v0.1.5 两次成功升级（更新下载、SHA-256 校验、
+      helper 替换 EXE、健康检查 ready marker、配置与收藏保留、备份清理、重启后窗口显示新
+      版本号），以及一次健康检查失败回滚（注入 ready marker 无法写入，helper 90 秒超时后
+      `rolled_back`，EXE 哈希还原为升级前）。回滚路径曾暴露两处真机 bug——配置保护读取时机
+      与 helper 自身映像占位 `.old` 导致回滚 ACCESS_DENIED——均已修复并回归
+      （见 fix-history.md 第九、十轮）。会话文件随回滚保留 \`rolled_back\` 终态与原因。
 - [ ]（暂缓）干净 Windows 10/11 上是否仍需附带运行库 DLL；`dumpbin /DEPENDENTS` 已确认当前 EXE 导入 VCRUNTIME140.dll 与 api-ms-win-crt-*，本机有运行库所以启动正常，不能替代干净机实测。按用户决定暂缓。
 - [x] 冷/热启动与空闲内存达标（本机 release 实测 633/45/47 ms，峰值 Working Set 29.5 MiB）。
 - [x] 1 万行真实日志下的鼠标/键盘交互验收。2026-12-12 用 `examples/fake_steamcmd.rs`（伪装
