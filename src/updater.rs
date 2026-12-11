@@ -760,7 +760,7 @@ fn replace_existing_file(source: &Path, target: &Path) -> Result<(), UpdateError
 /// masking permanent failures. The real-machine rollback failure in v0.1.4 hit
 /// exactly this window.
 fn rename_with_retry(source: &Path, target: &Path) -> io::Result<()> {
-    const ATTEMPTS: usize = 6;
+    const ATTEMPTS: usize = 20;
     for attempt in 0..ATTEMPTS {
         match fs::rename(source, target) {
             Ok(()) => return Ok(()),
@@ -772,7 +772,7 @@ fn rename_with_retry(source: &Path, target: &Path) -> io::Result<()> {
                     %error,
                     "rename failed; retrying"
                 );
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(500));
             }
             Err(error) => return Err(error),
         }
@@ -1229,7 +1229,14 @@ where
             // A rollback that itself fails must not leave the session parked in
             // rolling_back forever: the operator needs a terminal phase on disk
             // telling them the machine still runs the new build.
-            if let Err(rollback_error) = rollback_session(&mut session, &store, &reason) {
+            let mut rollback_result = rollback_session(&mut session, &store, &reason);
+            if rollback_result.is_err() {
+                // The freshly terminated child may keep its image locked for a
+                // few seconds; one more full attempt after a settle delay.
+                std::thread::sleep(Duration::from_secs(1));
+                rollback_result = rollback_session(&mut session, &store, &reason);
+            }
+            if let Err(rollback_error) = rollback_result {
                 session.fail(format!("{reason}; rollback failed: {rollback_error}"));
                 store.save(&session)?;
                 return Err(rollback_error);
