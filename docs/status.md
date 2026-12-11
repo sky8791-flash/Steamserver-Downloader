@@ -1,27 +1,45 @@
 # 实施状态
 
-更新：2026-12-06
+更新：2026-12-12（v0.1.3）
 
 本文是“现在完成到什么程度”的权威入口。`architecture.md` 描述设计边界与约束，
 不把临时修复写成架构；`fix-history.md` 按时间倒序保留故障、根因和验证过程。
 
 ## 当前结论
 
-- 代码层面：阶段一至阶段四的实现项已完成；本轮又补上恢复 journal 生命周期、恢复动作可用性、
-  任务门闩和确认面板交互的修复。本地检查、Clippy、全量测试和 Release 构建均通过
+- 代码层面：阶段一至阶段四的实现项已完成。2026-12-07 至 12-11 又补上 Finalizing 卡死修复、
+  设置页滚动与语言切换文案、游戏类型筛选、Windows 体积提示、任务错误行、进度写盘节流和
+  类型标签两行布局；2026-12-12 本地 `fmt` / `check` / Clippy / 全量测试 / Release 构建均通过
   （证据见下方“验证证据”）。
 - 真机层面：匿名下载、停止进程树、本机启动/空闲资源、首启/语言切换、单实例、收藏、
-  旧关闭最小化、Release ZIP 首启、真实 Release 资产查询/下载/校验已有实测证据；本轮还用真实窗口
-  验证了恢复面板推荐标签、悬停说明与取消不改盘，以及已结束任务的移除。
-  新的 `×` 确认弹窗与恢复完成弹窗仍需 GUI 复验。
+  旧关闭最小化、Release ZIP 首启、真实 Release 资产查询/下载/校验已有实测证据；
+  2026-12-06 还用真实窗口验证了恢复面板推荐标签、悬停说明与取消不改盘，以及已结束任务的移除。
+- 本轮（2026-12-12）只做了代码核对、单测、Clippy 和 Release 构建，没有启动 GUI；2026-12-07
+  之后新增或调整的界面（设置页滚动、语言切换文案、类型两行标签、体积提示、任务错误行）
+  仍需真实窗口复验。
 - 未完成：账号登录与 Steam Guard、私有 Beta 密码、真实更新链路、干净 Windows 运行库、
-  中文输入法人工输入、1 万行日志交互、普通桌面会话托盘菜单点击，以及两项专项单测
-  （启动过滤 Completed journal、恢复队列写失败时保留 journal）。这些项目不以“代码已写”
-  或“单元测试通过”代替真机验收。
+  中文输入法人工输入、1 万行日志交互、普通桌面会话托盘菜单点击、2026-12-07 之后界面的
+  真实窗口复验，以及两项专项单测（启动过滤 Completed journal、恢复队列写失败时保留 journal）。
+  这些项目不以“代码已写”或“单元测试通过”代替真机验收。
 
-## 本次复核
+## 2026-12-12 回写
 
-本轮从代码审阅出发修复了 7 项问题，并补了 4 个回归测试：
+本次按 `git log 2026-12-06..HEAD` 与当前源码核对，补齐 2026-12-07 至 12-11 的 6 个提交：
+
+- `a491e7c`：bootstrap exit 7 后，Job 中只剩过期非 SteamCMD helper 时不再无限等待，
+  改为查询 Job 进程列表并核对 `steamcmd.exe` 映像；设置页 ScrollView 给出明确宽高，
+  队列 pill 自适应，主题/语言/更新通道标签改 `min-width`，语言切换后重建设置与更新文案。
+- `1bdf84f`：新增游戏类型筛选、Windows 体积提示、任务错误行和进度写盘节流。
+- `8e75176`：类型标签拆两行时分别绑定两个数组，避免 `visible: false` 仍占位。
+- `29401cf` / `c0f68b0`：版本提升到 v0.1.2 / v0.1.3。
+- `68b3329`：重写根目录 `README.md`。
+
+2026-12-12 实测：`fmt`、`check`、Clippy、`cargo test`（172 passed）和 Release 构建全部通过；
+版本为 v0.1.3。未补造截图或真机结论，相关缺口继续保留 `[ ]`。
+
+## 2026-12-06 复核（历史）
+
+该轮从代码审阅出发修复了 7 项问题，并补了 4 个回归测试：
 
 - 恢复 journal：成功安装立即退役；启动时只保留队列仍门闩的 Completed journal；
   `Command::Recover` 先写队列再删 journal，删除失败只告警。
@@ -33,7 +51,7 @@
 - 文档同步：更新 `architecture.md`、`ui-design.md`、`fix-history.md`、`docs/README.md`、本文档和
   根目录 `README.md`。
 
-本轮没有补造截图、外部测试结果或真机验收结论；仍未验收的项目保持 `[ ]` 并注明缺口。
+该轮没有补造截图、外部测试结果或真机验收结论；仍未验收的项目保持 `[ ]` 并注明缺口。
 
 ## 阶段一：工程与核心模型
 
@@ -43,6 +61,8 @@
 - [x] 精选/自定义目录、App ID 精确匹配、7 天元数据缓存、迟到响应不回退缓存。
 - [x] 47 条离线精选服务端、公共分支 build id 版本列与 6 小时缓存。
 - [x] 状态机（仅 Finalizing 可完成）、FIFO 单任务队列、暂停、持久化、启动时活动任务转 Interrupted。
+- [x] 进度写盘节流：`update_progress()` 仍逐条更新内存，但百分比变化不足 0.5 且字节/速度未变时
+      不重写 `tasks.json`，避免每个 SteamCMD 进度行都触发写盘与 fsync（1bdf84f，含专项单测）。
 - [x] 中英文、外部语言包覆盖与中文回退、20 MiB 日志滚动、脱敏（含 JSON/引号键/`sessionId`）。
 - [x] 自定义条目可单独删除（列表行内 `×`），删除后立即持久化，内置精选不可删。
 - [x] 应用日志 `data/logs/app.log`（tracing + `RUST_LOG` 覆盖）。
@@ -62,6 +82,9 @@
 - [x] 临时脚本、匿名/账号/Beta/Guard；密钥只走 stdin 与内存 provider。
 - [x] 增量输出解析、两种 progress 行格式、结构化事件、SecretRedactor。
 - [x] Job Object KILL_ON_JOB_CLOSE、真实退出码、bootstrap exit 7 后继跟踪、超时。
+- [x] 审查修复：bootstrap exit 7 后 Job 中只剩过期非 SteamCMD helper 时不再无限等待；
+      通过 `QueryInformationJobObject` 取进程列表并用 `QueryFullProcessImageNameW` 核对
+      `steamcmd.exe` 映像，避免下载已完成却永久停在 Finalizing（a491e7c，含回归测试）。
 - [x] 暂存安装、ACF token 级校验、配置冲突保护、切换与恢复 journal。
 - [x] 审查修复：终止 Job 后等待进程树真正停止，再清理暂存目录。
 - [x] 审查修复：根进程退出后的输出排空有界，停止/超时不再被继承管道拖住。
@@ -116,6 +139,17 @@
 - [x] 审查修复：Notice 与恢复完成提示的状态栏文案改走 i18n，不再硬编码中文。
 - [x] 原生 Windows 托盘窗口与菜单（显示主窗口 / 退出）；受限宿主无法注册图标时回退到任务栏最小化。
 - [x] 托盘注册失败只记录诊断与提示，主程序继续运行；`Shell_NotifyIconW(NIM_ADD)` 返回 `ERROR_ACCESS_DENIED` 时已实测回退。
+- [x] 目录新增游戏类型筛选：`Catalog::genres()` 汇总并剔除通用 `dedicated-server` 标记，
+      空值表示“全部”；切类型时重算可见列表，自定义条目无类型，筛选时隐藏（1bdf84f，含单测）。
+- [x] 选中服务端显示 Windows 体积提示：按 depot 的 `config.oslist` 拆分 windows 与未标注平台
+      的 shared 体积；App 90 的 windows 合计与实测 `SizeOnDisk=84036925` 一致，界面按确定值/
+      区间显示并声明为估算（1bdf84f，含 5 个解析单测与 i18n 文案测试）。
+- [x] 任务行展示 `TaskItem.error`，失败原因不必打开日志才能看到（1bdf84f）。
+- [x] 审查修复：设置页 ScrollView 明确宽高，底部按钮可达；队列 pill 随文案伸缩；
+      主题/语言/更新通道标签改 `min-width`，英文不再截断（a491e7c）。
+- [x] 审查修复：语言切换后重新生成设置页与更新状态文案，四处硬编码中文提示改走 i18n（a491e7c）。
+- [x] 审查修复：类型标签分两行时分别绑定 `catalog-genres-first` / `catalog-genres-second`，
+      避免 `visible: false` 仍占布局把第二行挤出列宽（8e75176）。
 - [ ] 普通桌面双击会话下的真实托盘显示与菜单点击；2026-12-05 经 Shell COM 重试后进程仍是 low integrity，`Shell_NotifyIconW(NIM_ADD)` 返回 `ERROR_ACCESS_DENIED`。
 - [ ] Windows 中文输入法人工验收；截图与旧版关闭最小化已实测，新关闭确认面板待复验。
 
@@ -153,14 +187,18 @@
 ## 验证证据
 
 ```text
-cargo fmt --all -- --check  → 通过
-cargo check --all-targets   → 0 error / 0 warning
-cargo clippy --all-targets -- -D warnings → 通过
-cargo test --locked --offline → 161 passed; 0 failed（需 build.ps1 的 CARGO_PROFILE_DEV_DEBUG=0）
+cargo fmt --all -- --check  → 通过（2026-12-12）
+cargo check --all-targets --locked --offline → 0 error / 0 warning
+cargo clippy --all-targets --locked --offline -- -D warnings → 通过
+cargo test --locked --offline → 172 passed; 0 failed（2026-12-12，v0.1.3；需 build.ps1 的 CARGO_PROFILE_DEV_DEBUG=0）
 cargo build --locked --offline --release → target/release/steamserver-downloader.exe
 恢复 journal 生命周期      → 成功退役、写队列优先与不可发布目标均有回归测试；两项故障注入测试仍待补
+Finalizing exit 7 修复      → `bootstrap_exit_without_live_successor_does_not_hang_the_job` 通过
+进度写盘节流                → `sub_step_progress_advances_memory_without_rewriting_the_file` 通过
+类型筛选 / 体积解析         → `genre_filter_narrows_and_never_offers_the_generic_marker`、
+                              `windows_size_matches_the_measured_size_on_disk` 等相关单测通过
 actionlint 1.7.12            → 通过
-package-release.ps1         → dist/Steamserver-Downloader-0.1.0-win-x64.zip + .sha256
+package-release.ps1         → 2026-12-06 生成 dist/Steamserver-Downloader-0.1.0-win-x64.zip + .sha256（v0.1.3 未重跑）
 GUI 冒烟                    → 进程存活，data/{catalog,locales,logs,servers,steamcmd,updates,updater} + logs/app.log
 恢复面板真实窗口            → 推荐标签、悬停说明与离开复位正常；取消后 settings/tasks/journal 哈希不变
 已结束任务移除              → 任务行显示「移除」，点击后 tasks.json 任务数 1 → 0
@@ -206,6 +244,8 @@ Release ZIP 冒烟            → 解压后首启正常；新关闭确认弹窗�
 - [ ] 普通桌面会话中的托盘图标显示、“显示主窗口”和“退出”菜单点击；受限宿主下仅验证了 `NIM_ADD` 被拒后的回退路径。
 - [ ] Windows 中文输入法人工输入；截图、字体回退和旧版关闭最小化已实测，不等于输入法交互已验收。
 - [ ] 右上角 `×` 的“完全退出 / 隐藏窗口 / 取消”弹窗与恢复完成弹窗需 GUI 交互复验。
+- [ ] 2026-12-07 之后新增/调整界面的真实窗口复验：设置页滚动到底、语言切换文案、
+      类型两行标签与选中态、Windows 体积提示、任务错误行；本轮只验证了构建与单测。
 
 ## 实现说明
 
