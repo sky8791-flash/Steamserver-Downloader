@@ -730,12 +730,12 @@ fn replace_existing_file(source: &Path, target: &Path) -> Result<(), UpdateError
             .unwrap_or("exe")
     ));
     let mut had_old = false;
-    match fs::rename(target, &backup) {
+    match rename_with_retry(target, &backup) {
         Ok(()) => had_old = true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if let Err(error) = fs::rename(source, target) {
+    if let Err(error) = rename_with_retry(source, target) {
         // Restore the old file. If that also fails, the backup is the only
         // remaining copy and is deliberately left on disk for manual recovery.
         if had_old {
@@ -752,6 +752,32 @@ fn replace_existing_file(source: &Path, target: &Path) -> Result<(), UpdateError
         let _ = fs::remove_file(&backup);
     }
     Ok(())
+}
+
+/// A freshly terminated process or an antivirus scan can hold an image handle
+/// for a moment after the helper killed the unhealthy child. The rename then
+/// fails with a sharing violation; a bounded retry absorbs that window without
+/// masking permanent failures. The real-machine rollback failure in v0.1.4 hit
+/// exactly this window.
+fn rename_with_retry(source: &Path, target: &Path) -> io::Result<()> {
+    const ATTEMPTS: usize = 6;
+    for attempt in 0..ATTEMPTS {
+        match fs::rename(source, target) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
+            Err(error) if attempt + 1 < ATTEMPTS => {
+                tracing::debug!(
+                    source = %source.display(),
+                    target = %target.display(),
+                    %error,
+                    "rename failed; retrying"
+                );
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("retry loop returns on the final attempt")
 }
 
 fn safe_component(value: &str) -> Result<&str, UpdateError> {
@@ -1200,7 +1226,14 @@ where
             let _ = child.wait();
         }
         if session.backup_exe.is_file() {
-            rollback_session(&mut session, &store, &reason)?;
+            // A rollback that itself fails must not leave the session parked in
+            // rolling_back forever: the operator needs a terminal phase on disk
+            // telling them the machine still runs the new build.
+            if let Err(rollback_error) = rollback_session(&mut session, &store, &reason) {
+                session.fail(format!("{reason}; rollback failed: {rollback_error}"));
+                store.save(&session)?;
+                return Err(rollback_error);
+            }
         } else {
             session.fail(reason.clone());
             store.save(&session)?;
@@ -1749,6 +1782,101 @@ mod tests {
             let restored = SessionStore::new(&dir).load().unwrap().unwrap();
             assert_eq!(restored.phase, UpdatePhase::RolledBack);
         });
+    }
+
+    // Regression for the real-machine v0.1.4 failure: the helper killed the
+    // unhealthy child and immediately renamed the replaced executable, which
+    // was still held by the dying process. The bounded retry must absorb that
+    // window so the rollback actually restores the previous build.
+    #[test]
+    #[cfg(windows)]
+    fn rollback_retries_while_the_replaced_exe_handle_is_held() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = test_dir();
+        let downloaded = DownloadedRelease {
+            release: serde_json::from_value(release_json()).unwrap(),
+            asset: ReleaseAsset {
+                name: "app.exe".into(),
+                api_url: None,
+                browser_download_url: "https://example.invalid/app.exe".into(),
+                size: 3,
+                digest: None,
+            },
+            path: dir.join("new.exe"),
+            sha256: hex_lower(&Sha256::digest(b"new")),
+            size: 3,
+        };
+        fs::write(&downloaded.path, b"new").unwrap();
+        let old = dir.join("old.exe");
+        fs::write(&old, b"old").unwrap();
+        let session_path = dir.join("updater/update-session.json");
+        let mut session = UpdateSession::new(&dir, &downloaded, &old).unwrap();
+        session.phase = UpdatePhase::WaitingForExit;
+        let store = SessionStore::new(&dir);
+        store.save(&session).unwrap();
+        let session_watch = session_path.clone();
+        let lock_path = old.clone();
+        let lock = std::thread::spawn(move || {
+            // Hold the handle only once the helper has already replaced the
+            // executable: the failing rename is the rollback itself, exactly
+            // like the real-machine failure.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if std::fs::read(&lock_path).is_ok_and(|bytes| bytes == b"new") {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&lock_path)
+                .unwrap();
+            // Release inside the bounded retry window: the first rename fails
+            // against this handle, the retry after the release must succeed.
+            let rollback_deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let phase = std::fs::read_to_string(&session_watch)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_str::<serde_json::Value>(&bytes).ok())
+                    .and_then(|value| {
+                        value
+                            .get("phase")
+                            .and_then(|phase| phase.as_str().map(str::to_owned))
+                    });
+                if phase.as_deref() == Some("rolling_back") {
+                    break;
+                }
+                if std::time::Instant::now() >= rollback_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            drop(file);
+        });
+        let args = HelperArguments {
+            session_path: session_path.clone(),
+            parent_pid: 999999,
+            wait_timeout: Duration::ZERO,
+            health_timeout: Duration::from_secs(3),
+            stable_window: Duration::ZERO,
+            launch: false,
+        };
+        assert!(run_helper(args).is_err());
+        lock.join().unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"old");
+        let restored = SessionStore::new(&dir).load().unwrap().unwrap();
+        assert_eq!(
+            restored.phase,
+            UpdatePhase::RolledBack,
+            "failure_reason: {:?}",
+            restored.failure_reason
+        );
     }
 
     #[test]
