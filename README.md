@@ -1,169 +1,328 @@
-# Steamserver-Downloader
+<div align="center">
+  <img src="https://raw.githubusercontent.com/sky8791-flash/Steamserver-Downloader/main/assets/icon-128.png" width="112" alt="Steamserver Downloader 图标">
+  <h1>Steamserver Downloader</h1>
+  <p>Windows 绿色便携的 SteamCMD 专用服务器下载工具</p>
+  <p>下载、更新、校验 Steam 专用服务器文件，不启动或托管服务器。</p>
 
-Windows 绿色便携的 SteamCMD 服务端下载工具。Rust + Slint，GPL-3.0-only。
+  <p>
+    <a href="https://github.com/sky8791-flash/Steamserver-Downloader/releases/latest">
+      <img src="https://img.shields.io/github/v/release/sky8791-flash/Steamserver-Downloader?display_name=tag" alt="最新版本">
+    </a>
+    <a href="https://github.com/sky8791-flash/Steamserver-Downloader/actions/workflows/ci.yml">
+      <img src="https://github.com/sky8791-flash/Steamserver-Downloader/actions/workflows/ci.yml/badge.svg" alt="CI">
+    </a>
+    <a href="LICENSE.txt">
+      <img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="GPL-3.0-only">
+    </a>
+    <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows" alt="Windows x64">
+  </p>
+</div>
 
-源码仓库：<https://github.com/sky8791-flash/Steamserver-Downloader>
-
-<p align="center">
-  <img src="assets/icon-128.png" width="96" alt="Steamserver-Downloader 图标">
-</p>
-
-内部设计、实施状态和修复记录见 [docs/README.md](docs/README.md)；该目录仅保留在本机，
-不随发布 ZIP 分发。
-
-## 如何使用
-
-1. 从 Releases 解压 ZIP，双击 `Steamserver-Downloader.exe`。程序不需要安装，也不写注册表。
-2. 首次运行按四步向导选择 SteamCMD 来源（使用已有 `steamcmd.exe` 或自动下载）和默认服务端目录。
-3. 在“下载”页搜索游戏名、中文别名或 App ID；从 47 条精选服务端中选择，或手动输入 App ID / 添加自定义条目。
-4. 选择安装目录与登录方式。账号、密码、Steam Guard 和 Beta 密码按任务需要输入；凭据默认不保存。
-5. 点击“开始下载”，在下载页查看进度与速度，或在“任务”页查看队列、日志和恢复动作。
-6. 下载完成后可用“打开”进入安装目录。程序只下载/更新/校验服务端文件，不启动服务端。
-
-从源码运行时，先完成下方“构建”，再执行 PowerShell：
-
-```powershell
-.\build.ps1 -Mode release
-.\target\release\steamserver-downloader.exe
-```
-
-程序数据写入 EXE 同级 `data/`；点击右上角 `×` 会弹出“完全退出程序 / 隐藏窗口 / 取消”选择。
-选择隐藏窗口时下载任务继续运行，可从托盘恢复；受限桌面宿主无法注册托盘图标时
-自动回退到任务栏最小化。界面不再提供独立的“退出”按钮。
-
-## 已实现
-
-- 便携 `data/` 目录、原子设置/任务持久化、损坏文件隔离与恢复。
-- 47 条离线精选服务端（App ID 与官方名称逐条核对）、中英文名称/缩写/App ID 搜索、手动 App ID、
-  自定义条目、7 天元数据缓存、公共分支 build id 版本列与 6 小时版本缓存。
-- 目录支持“全部 / 精选 / 收藏”筛选，列表右侧星标即时收藏并持久化。
-- 单任务队列、整体暂停、重复 App ID 防护、停止与失败重试、启动时中断恢复；排队中或已结束的
-  任务记录可删除，正在运行的任务必须先停止。
-- 首次运行四步向导（欢迎 / SteamCMD 来源 / 服务端目录 / 完成），单实例启动并聚焦已有窗口。
-- 官方 SteamCMD ZIP 自动下载/解压、手动 `steamcmd.exe` 模式、更新检查。
-- 目录/文件使用系统对话框选择；「打开」经 `ShellExecuteEx` 交给已运行的 shell，
-  不再拉起 `explorer.exe`（旧实现的 `0xc0000142` 模态框由此而来）。
-- 设置改动即时生效并落盘（无「保存设置」按钮）；窗口可自由缩放/最大化，布局跟随。
-- 匿名与账号登录、Beta 分支、Steam Guard，密码/Guard 仅经 stdin 传递。
-- stdout/stderr 增量解析（CR/LF/CRLF、跨包 UTF-8）、结构化进度、20 MiB 滚动日志与脱敏。
-- Windows Job Object 进程树管理、真实退出码、bootstrap exit 7 后继进程快照与整树等待。
-- 暂存安装、ACF 清单校验、`.previous` 保留、配置冲突保护（`.downloader-new`）、恢复 journal。
-- 中断安装在任务行只显示「需要恢复处理」+「处理…」，点开后在一个 440px 确认面板里选择
-  “应用新版本 / 回退到更新前 / 清理暂存”；每个选项写明后果、鼠标悬停显示详细说明，推荐项带标记，
-  不可用的选项置灰并说明原因，不自动猜测。执行后弹出结果提示，并按动作把任务标记为
-  完成或停止，清除恢复标记后刷新队列。
-- 恢复 journal 生命周期闭环：成功安装后立即退役 journal；启动时只保留队列仍门闩的记录；
-  恢复动作先写队列再删 journal，队列写失败时保留 journal 供重试；推荐标签与悬停说明互不干扰。
-- DPAPI 当前用户凭据保存（默认不保存）、中英文与外部语言包、诊断 JSON 导出。
-- 网络代理可分别用于版本元数据、SteamCMD 下载和程序更新；更新通道支持稳定版 / 预览版，
-  设置页可直接测试代理，下载期间显示检查、下载、校验状态与字节进度。
-- 原生 Windows 托盘提供“显示主窗口 / 退出”；受限桌面宿主无法注册托盘时自动回退到任务栏最小化。
-- 更新资产就绪后按钮切换为“退出并安装更新”；有任务运行时提供“等待当前任务 / 停止全部并更新 / 取消”。
-- GitHub Release 查询、流式 SHA-256 校验、同一 EXE 启动的独立 helper 进程、ready 标记健康检查与回滚。
-- 记住窗口尺寸/最大化、上次页面和上次服务端；应用日志按 30 天保留并滚动。
-- 每个任务可直接打开独立日志；全局日志用于应用诊断。
-- 纸白墨色安静控制台界面（下载 / 任务 / 设置三页 + 常驻状态日志带）。
-
-## 构建
-
-前置：Rust 1.85+、Visual Studio 2022/2026 C++ Build Tools、Node.js 18+、Git for Windows。
-
-```powershell
-# 首次：生成锁文件并下载依赖（经本地 HTTP 桥接，绕过本机 schannel 故障）
-.\scripts\bootstrap-dependencies.ps1
-
-# 测试与构建
-.\build.ps1 -Test
-.\build.ps1 -Mode release
-
-# 生成发布 ZIP + SHA-256
-.\scripts\package-release.ps1
-```
-
-输出：`target/release/steamserver-downloader.exe`（单文件，约 17 MB）。程序数据写入 EXE 同级 `data/`，不写注册表。
-发布脚本输出 `dist/Steamserver-Downloader-<version>-win-x64.zip` 与对应 `.sha256` 文件，
-同时刷新 `dist/Steamserver-Downloader.exe`；包内包含 EXE、README、GPLv3 文本和第三方许可说明。
-
-`data/` 目录包含 `settings.json`、`tasks.json`、`credentials.bin`（可选，DPAPI 加密）、
-`catalog/`、`locales/`、`logs/`、`servers/`、`steamcmd/`、`updates/` 与 `updater/`。
-设置更改即时落盘；任务状态、收藏、筛选、窗口尺寸与上次页面也保存在该目录。
-更新只替换 EXE，不覆盖 `data/` 和服务端文件。
-
-常用验证命令：
-
-```powershell
-# 本机需要 build.ps1 的原生工具链/调试符号设置
-.\build.ps1 -Test
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo build --locked --release
-```
-
-`cargo test --locked` 在已按 `build.ps1` 设置 `CARGO_HOME=.cargo-home`、
-`CARGO_PROFILE_DEV_DEBUG=0` 并加载 Visual Studio amd64 环境时，本机实测
-161 passed / 0 failed；直接运行可能因 `cl.exe D8050` 失败。普通依赖下载也可能遇到
-Cargo 自带 libcurl 的 schannel 凭证问题，依赖已通过 `scripts/bootstrap-dependencies.ps1`
-固化到 `.cargo-home`，上述命令均使用离线依赖。
-
-`.github/workflows/ci.yml` 在 Windows 上执行格式检查、Clippy、全量测试、Release 构建和发布包生成。
-
-### 本机环境说明
-
-Cargo 自带的 libcurl 使用 Windows schannel，在本机无法获取 TLS 凭证（`SEC_E_NO_CREDENTIALS`）。
-`scripts/crates-proxy.mjs` 用 Node 的 OpenSSL 在 `127.0.0.1:8765` 做纯 HTTP → crates.io 的桥接，
-`.cargo-home/config.toml` 把 crates-io 指向该桥接；依赖下载完成后即可离线构建。
-`build.ps1` 另外设置 `CARGO_PROFILE_*_DEBUG=0`：`cl.exe` 会拒绝 ring 的超长 `/Z7` 调试记录。
-
-## 验证状态
-
-```text
-cargo check --all-targets   → 0 error, 0 warning
-cargo clippy --all-targets -- -D warnings → 通过
-cargo test --locked --offline → 161 passed, 0 failed（CARGO_PROFILE_DEV_DEBUG=0）
-cargo build --locked --offline --release → target/release/steamserver-downloader.exe
-actionlint 1.7.12            → 通过
-GUI 启动冒烟                → 进程存活，按文档创建 data/{catalog,locales,logs,servers,steamcmd,updates,updater}
-恢复面板真实窗口            → 推荐标签、悬停说明与离开复位正常；取消后 settings/tasks/journal 哈希不变
-已结束任务移除              → 任务行显示「移除」，点击后 tasks.json 任务数 1 → 0
-版本扫描冒烟                → 47 条精选条目全部取到 public build id 并落盘 catalog.json
-首启 / 英文界面             → 隔离 data 目录实测，四步向导与中英文主界面渲染正常
-收藏筛选                    → App 740 收藏后“收藏”页仅显示该条目并保持星标
-单实例 / 关闭行为           → 第二次启动退出码 0 且窗口数保持 1；右上角 `×` 的确认弹窗需重新 GUI 冒烟
-启动 / 空闲资源             → 3 次实测 633 ms / 45 ms / 47 ms；峰值 Working Set 29.5 MiB
-匿名下载探针                → 2026-12-05 实测 App 90（Half-Life Dedicated Server）完整下载约 906 MB、校验、提交并发布；manifest `StateFlags=4`
-停止进程树                  → 探针触发 stop 后 SteamCMD/探针进程均为 0，暂存目录与空 journal 清理完成
-Release ZIP 冒烟            → 解压后首启正常；右上角 `×` 的确认弹窗需重新 GUI 冒烟
-更新下载集成测试            → 本地 fixture 与真实 GitHub Release `v0.1.0` 均通过查询、流式下载与 SHA-256 校验；EXE 替换、ready 与回滚仍待真实升级实测
-更新助手失败回滚探针        → 2026-12-06 会话记录 phase=rolled_back，旧 EXE 哈希与备份一致，ready marker 缺失后回滚
-运行库导入表                → `dumpbin /DEPENDENTS` 显示 Release EXE 导入 VCRUNTIME140.dll 与 api-ms-win-crt-*；干净 Windows 仍需实测
-```
-
-尚未在真机验收的项目包括：SteamCMD 账号登录与 Steam Guard、私有 Beta 分支、干净 Windows
-运行库、Windows 平台中文输入、普通桌面会话下的托盘显示与菜单点击、更新助手替换 EXE、
-健康检查的成功分支、1 万行日志人工交互、右上角 `×` 确认弹窗与恢复完成弹窗的 GUI 交互。
-匿名真实下载、停止进程树和本机启动/空闲性能目标
-已完成实测；更新助手失败回滚有本地会话证据；托盘注册失败时回退到任务栏最小化已实测，
-但普通桌面会话的托盘菜单点击仍未验收。
-逐项状态与证据口径详见 [docs/status.md](docs/status.md)。
-
-自动更新指向 `sky8791-flash/Steamserver-Downloader`。真实 `v0.1.0` Release 的查询、API asset
-下载和 SHA-256 校验已联调；替换 EXE、健康检查与失败回滚仍需在后续版本发布时做升级实测。
-
-## 运行边界
-
-程序只下载、更新和校验服务端文件，不启动服务端，不管理防火墙、插件或存档。
-
-内置精选条目是离线种子，不代表 Valve 当前始终允许匿名下载；实际结果以 SteamCMD 输出和本地安装状态为准。
+> [!IMPORTANT]
+> Steamserver Downloader 只负责下载、更新和校验服务端文件。它不会启动服务端，也不管理防火墙、插件、存档或服务器进程。
 
 ## 目录
 
-- `src/config.rs`、`catalog.rs`、`tasks.rs`、`i18n.rs`、`logging.rs`：核心模型，不依赖 Slint。
-- `src/steamcmd.rs`、`process.rs`、`installer.rs`：下载后端与进程/安装管理。
-- `src/credentials.rs`、`updater.rs`、`diagnostics.rs`：平台能力。
-- `src/app.rs`：Slint 事件桥与应用装配；`src/tray.rs`：原生 Windows 托盘窗口与菜单。
-- `examples/download_probe.rs`：复用正式安装链路的匿名 SteamCMD 下载探针。
-- `examples/update_probe.rs`：复用正式更新器查询、下载并校验真实 GitHub Release。
-- `examples/recover_probe.rs`：对真实中断任务执行与应用相同的恢复动作，便于清理探针产物。
-- `ui/main.slint`：界面与交互布局。
-- `assets/`：应用图标（`app.ico` 由 `build.rs` 编入 EXE，另附 SVG 与各尺寸 PNG）。
-- `scripts/make-icon.py`：图标生成脚本，改设计后重跑即可。
+- [项目简介](#项目简介)
+- [下载](#下载)
+- [快速开始](#快速开始)
+- [功能](#功能)
+- [工作方式](#工作方式)
+- [中断恢复](#中断恢复)
+- [数据与隐私](#数据与隐私)
+- [从源码构建](#从源码构建)
+- [验证与质量](#验证与质量)
+- [项目结构](#项目结构)
+- [已知限制](#已知限制)
+- [常见问题](#常见问题)
+- [许可证](#许可证)
+
+## 项目简介
+
+Steamserver Downloader 是一个面向 Windows x64 的便携桌面应用，使用 Rust 和 Slint 构建。
+它在 SteamCMD 之上提供服务端目录、任务队列、进度与日志、暂存安装、中断恢复和程序更新，
+让下载与更新专用服务器不再需要反复手工执行 SteamCMD 命令。
+
+主要特点：
+
+- **绿色便携**：无需安装，不向注册表写入应用数据，程序数据默认保存在 EXE 同级 `data/`。
+- **可视化下载**：搜索、筛选并选择服务端，查看进度、速度、错误和任务日志。
+- **安全切换**：先在暂存目录下载并校验，再切换为正式安装目录。
+- **显式恢复**：更新中断后由用户决定应用新版本、回退或清理暂存，程序不会自动猜测。
+- **双语界面**：内置简体中文和 English，并支持外部语言包覆盖。
+
+本项目与 Valve 无隶属关系。SteamCMD 由 Valve 提供，不会随本仓库或发布包分发；
+程序会在用户选择自动管理 SteamCMD 时从 Valve 官方地址下载。
+
+## 下载
+
+前往 [Releases](https://github.com/sky8791-flash/Steamserver-Downloader/releases/latest) 下载最新版本。
+
+| 发布资产 | 用途 |
+| --- | --- |
+| `Steamserver-Downloader-<version>-win-x64.zip` | 推荐。完整便携包，包含 EXE、README、许可证、第三方声明和校验文件 |
+| `Steamserver-Downloader.exe` | 单独的主程序，适合已有 `data/` 的用户 |
+| `SHA256SUMS.txt` | 发布包内 EXE 的 SHA-256 |
+| `Steamserver-Downloader-<version>-win-x64.zip.sha256` | ZIP 文件的 SHA-256 |
+
+下载后建议在解压目录中核对发布包 SHA-256：
+
+```powershell
+$zip = Get-ChildItem .\Steamserver-Downloader-*-win-x64.zip | Select-Object -First 1
+(Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+Get-Content "$($zip.FullName).sha256"
+```
+
+两个输出中的哈希值应完全一致。
+
+## 快速开始
+
+1. 下载并解压 ZIP 到一个可写目录。不要把程序放在需要管理员权限才能写入的位置。
+2. 双击 `Steamserver-Downloader.exe`。
+3. 首次运行时完成四步向导：
+   - 阅读欢迎说明；
+   - 选择自动下载或使用已有的 `steamcmd.exe`；
+   - 选择默认服务端目录；
+   - 确认设置并进入主界面。
+4. 在“下载”页搜索游戏名、中文别名、英文名、缩写或 App ID。
+5. 选择服务端、安装目录和登录方式，然后点击“开始下载”。
+6. 在“任务”页查看队列、进度、错误和独立任务日志；完成后可用“打开”进入安装目录。
+
+程序支持手动输入 App ID，也允许把未收录的 App ID 添加为自定义条目。
+内置精选条目只是离线种子，最终是否可下载、是否允许匿名访问，以 SteamCMD 的实际结果为准。
+
+### 关闭窗口
+
+点击右上角 `×` 时，程序会询问：
+
+- **完全退出程序**：停止程序并退出；
+- **隐藏窗口**：下载任务继续运行，可从系统托盘恢复窗口；
+- **取消**：留在当前窗口，不执行任何操作。
+
+如果当前桌面环境无法注册托盘图标，程序会回退到任务栏最小化。
+
+## 功能
+
+| 类别 | 能力 |
+| --- | --- |
+| 服务端目录 | 内置 47 条离线精选服务端；支持中英文名称、缩写和 App ID 搜索；支持全部、精选、收藏和游戏类型筛选；支持自定义条目 |
+| 版本信息 | 显示公共分支最新 build id、本地已安装 build id 和 Windows 下载体积提示；元数据与版本信息使用本地缓存 |
+| 下载队列 | 单任务 FIFO 队列、整体暂停、停止、失败重试、重复 App ID 防护、进度与速度显示、任务错误状态 |
+| SteamCMD | 自动下载官方 SteamCMD ZIP，或使用已有 `steamcmd.exe`；支持匿名登录、Steam 账号、Beta 分支和 Steam Guard |
+| 安装保护 | 使用暂存目录下载；校验 App ID、安装目录和 ACF 清单；保护用户修改过的配置；切换时保留可恢复的旧版本 |
+| 进程管理 | 使用 Windows Job Object 管理 SteamCMD 进程树；停止任务后等待相关进程真正退出，避免残留进程 |
+| 中断恢复 | 使用恢复 journal 记录切换阶段；根据磁盘状态提供可执行动作，并明确展示每个动作的后果 |
+| 日志与诊断 | 每个任务提供独立日志；应用日志支持滚动、保留策略和敏感信息脱敏；可导出诊断 JSON |
+| 桌面体验 | 下载、任务、设置三页布局；中英文切换；窗口尺寸、最大化、上次页面和上次服务端持久化；原生 Windows 托盘 |
+| 程序更新 | 支持稳定版和预览版通道；查询 GitHub Release，流式下载并校验 SHA-256；更新助手支持健康检查和失败回滚 |
+| 网络设置 | 可配置 HTTP/HTTPS 代理，用于版本元数据、SteamCMD 引导包和程序更新请求，并可在设置页测试连接 |
+
+## 工作方式
+
+一次下载任务会依次经过以下阶段：
+
+1. **选择服务端**：从内置目录选择，或手动输入 App ID。
+2. **创建任务**：检查安装路径和重复任务，将任务加入持久化队列。
+3. **运行 SteamCMD**：通过受控脚本启动 SteamCMD，密码、Steam Guard 和 Beta 密码只经标准输入传递。
+4. **解析输出**：增量处理 stdout/stderr，识别进度、速度、状态、错误和登录提示。
+5. **校验暂存结果**：检查 SteamCMD 写出的 manifest、App ID、安装目录和文件状态。
+6. **发布安装**：保护用户配置，将旧版本移至 `.previous`，再把暂存目录切换为正式目录。
+7. **收尾**：更新任务状态、清理暂存文件和恢复 journal，保留任务日志供排查。
+
+程序不会因为目录中存在旧版本就自动覆盖它。更新前会先准备暂存目录，
+只有通过校验后才进入切换阶段；切换中断时则进入显式恢复流程。
+
+## 中断恢复
+
+如果程序在切换安装目录时中断，任务会显示“需要恢复处理”。
+点击“处理…”后，程序会根据磁盘上的实际状态提供以下动作：
+
+| 动作 | 结果 |
+| --- | --- |
+| 应用新版本 | 新版本成为正式目录；从旧版本复制用户修改过的配置，然后删除旧版本。执行后无法回退 |
+| 回退到更新前 | 当前目录先移到暂存区，更新前的版本恢复为正式目录；新文件保留，可稍后重新下载 |
+| 清理暂存 | 删除未完成的暂存目录，已安装版本保持不变；任务记录保留，可重试或删除 |
+
+程序会标记推荐项，但不会替用户执行。无法在当前磁盘状态下完成的动作会被禁用，
+鼠标悬停时会显示该动作的具体后果；选择“取消”不会修改任何文件。
+
+## 数据与隐私
+
+程序数据使用便携式 `data/` 目录，不向注册表写入：
+
+```text
+data/
+├─ settings.json          设置、收藏、窗口与界面状态
+├─ tasks.json             任务队列与恢复状态
+├─ credentials.bin        可选，Windows DPAPI 加密凭据
+├─ catalog/               服务端目录与元数据缓存
+├─ locales/               外部语言包
+├─ logs/                  应用日志与任务日志
+├─ servers/               默认服务端目录与暂存区
+├─ steamcmd/              自动管理的 SteamCMD
+├─ updates/               已下载的更新资产
+└─ updater/               更新助手会话与状态
+```
+
+- 账号和密码默认不保存。
+- 用户主动选择保存时，凭据使用 Windows DPAPI 加密，并绑定当前 Windows 用户。
+- 密码、Steam Guard 和 Beta 密码不会写入任务文件；传递时只经 SteamCMD 标准输入。
+- 日志在写盘前进行敏感信息脱敏，但分享日志或诊断文件前仍应人工检查。
+- 设置、任务和目录元数据会持久化到 `data/`；默认服务端目录可由用户改到其他位置。
+- 程序更新只替换 EXE，不覆盖 `data/` 和已安装的服务端文件。
+
+## 从源码构建
+
+### 环境要求
+
+- Windows x64
+- Rust 1.85 或更高版本，并安装 `rustfmt` 和 `clippy`
+- Visual Studio 2022/2026 C++ Build Tools 与 Windows SDK
+- Git，用于克隆仓库
+- Node.js 18 或更高版本，仅在使用仓库提供的 Windows 构建包装脚本时需要
+
+### 标准 Cargo 构建
+
+在网络和本机工具链正常的环境中，可以直接使用 Cargo：
+
+```powershell
+git clone https://github.com/sky8791-flash/Steamserver-Downloader.git
+Set-Location .\Steamserver-Downloader
+
+cargo test --locked
+cargo build --locked --release
+```
+
+Release 可执行文件输出到：
+
+```text
+target\release\steamserver-downloader.exe
+```
+
+### Windows 构建脚本
+
+仓库还提供 `build.ps1`，用于加载 Visual Studio amd64 开发环境、设置仓库本地
+`CARGO_HOME` 与临时目录，并关闭可能触发本机 `cl.exe D8050` 的原生调试信息：
+
+```powershell
+.\build.ps1 -Test
+.\build.ps1 -Mode release
+```
+
+`scripts\bootstrap-dependencies.ps1` 和 `scripts\crates-proxy.mjs` 是为维护者当前
+Windows 网络环境准备的依赖引导工具，不应视为所有开发环境的必需步骤。
+
+### 生成发布包
+
+先完成 Release 构建，再运行：
+
+```powershell
+.\scripts\package-release.ps1
+```
+
+脚本会生成：
+
+- `dist\Steamserver-Downloader-<version>-win-x64.zip`
+- `dist\Steamserver-Downloader-<version>-win-x64.zip.sha256`
+- `dist\Steamserver-Downloader.exe`
+
+ZIP 内包含主程序、README、GPLv3 许可证、第三方声明和 `SHA256SUMS.txt`。
+
+## 验证与质量
+
+提交改动前建议运行：
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+```
+
+GitHub Actions 会在 Windows 上自动执行：
+
+1. `cargo fmt --all -- --check`
+2. `cargo clippy --locked --all-targets -- -D warnings`
+3. `cargo test --locked`
+4. `cargo build --locked --release`
+5. `scripts/package-release.ps1`
+6. 上传 ZIP 与 SHA-256 构建产物
+
+已有真机记录包括匿名下载、停止 SteamCMD 进程树、Release ZIP 首启、恢复面板取消不改盘、
+GitHub Release 资产查询/下载/校验，以及更新助手失败回滚。
+账号登录与 Steam Guard、私有 Beta、干净 Windows 运行库、普通桌面托盘菜单、
+成功替换 EXE 的端到端升级等仍需进一步真机验收。
+
+历史验收范围和证据口径见
+[docs/status.md](https://github.com/sky8791-flash/Steamserver-Downloader/blob/main/docs/status.md)。
+该文档记录的是阶段性状态，
+不应替代当前版本的发布说明和实际使用结果。
+
+## 项目结构
+
+```text
+Steamserver-Downloader/
+├─ src/
+│  ├─ app.rs              Slint 事件桥、命令处理与应用装配
+│  ├─ catalog.rs          服务端目录、搜索、筛选与元数据缓存
+│  ├─ config.rs           设置、便携路径与持久化
+│  ├─ tasks.rs            任务状态机与队列
+│  ├─ steamcmd.rs         SteamCMD 下载、脚本与输出事件
+│  ├─ steamapi.rs         公共 App 信息与下载体积解析
+│  ├─ process.rs          Windows 进程树、Job Object 与输出解析
+│  ├─ installer.rs        暂存安装、校验、切换与恢复
+│  ├─ credentials.rs      Windows DPAPI 凭据
+│  ├─ updater.rs          GitHub Release 更新与回滚
+│  ├─ diagnostics.rs      诊断信息收集与导出
+│  ├─ logging.rs          日志滚动、保留与脱敏
+│  ├─ i18n.rs             中英文与外部语言包
+│  ├─ shell.rs            Windows 文件与目录对话框
+│  └─ tray.rs             原生 Windows 托盘
+├─ ui/main.slint          界面与交互布局
+├─ examples/              下载、更新、恢复和布局探针
+├─ scripts/               依赖引导、发布打包和图标脚本
+├─ assets/                应用图标与预览资源
+├─ docs/status.md         阶段性实施与验收记录
+├─ build.ps1              Windows 构建与测试入口
+├─ Cargo.toml             Rust 工程配置
+└─ THIRD-PARTY-NOTICES.md 第三方组件与许可说明
+```
+
+## 已知限制
+
+- 仅面向 Windows x64；当前没有 Linux、macOS 或 ARM 版本。
+- 不启动或托管服务端，不管理端口、防火墙、插件、模组、存档和游戏配置。
+- 内置目录是手工维护的离线种子，不保证条目永久有效或始终允许匿名下载。
+- Windows 下载体积来自公共元数据，可能是范围或估算值，实际大小以 SteamCMD 下载结果为准。
+- SteamCMD 账号登录、Steam Guard 和私有 Beta 已实现，但仍缺少完整的真机交互验收。
+- 自动更新已验证查询、下载、校验和失败回滚；成功替换 EXE 的完整升级链路仍需在后续版本实测。
+- 当前 EXE 依赖 Windows 运行库；在没有开发工具的干净 Windows 环境中是否可直接运行仍需验证。
+
+## 常见问题
+
+### 为什么不需要安装？
+
+程序、设置和默认数据都保存在 EXE 所在目录。复制整个目录即可迁移其中保存的普通数据；
+使用 DPAPI 保存的凭据绑定当前 Windows 用户，迁移到其他用户或设备后需要重新输入。
+
+### 为什么不直接覆盖旧版本？
+
+直接覆盖会中断正在使用的服务端，也难以处理用户修改过的配置。
+程序先在暂存目录完成下载与校验，再切换目录；中断时保留恢复 journal 和旧版本供用户选择。
+
+### 为什么匿名下载会失败？
+
+是否允许匿名下载由 Valve 和具体 App 决定。内置目录只提供 App ID 与名称，
+不代表当前一定可以匿名获取；请查看任务日志和 SteamCMD 输出。
+
+### 会不会自动保存 Steam 密码？
+
+不会。凭据默认不保存，只有用户主动开启保存后才使用 Windows DPAPI 加密，
+并且加密数据只允许当前 Windows 用户解密。
+
+## 许可证
+
+Steamserver Downloader 使用 [GPL-3.0-only](LICENSE.txt) 许可证。
+运行时和构建依赖保留各自许可证，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+SteamCMD 是 Valve 的独立软件，不包含在本仓库或发布包中。
