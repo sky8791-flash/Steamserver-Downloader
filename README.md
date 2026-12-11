@@ -253,6 +253,20 @@ GitHub Release 资产查询/下载/校验，以及更新助手失败回滚。
 账号登录与 Steam Guard、私有 Beta、干净 Windows 运行库、普通桌面托盘菜单、
 成功替换 EXE 的端到端升级等仍需进一步真机验收。
 
+需要驱动真实窗口时，可以用 `scripts/slint-probe.ps1` 启动 `target/` 下的临时副本，
+按客户端坐标发送 hover/click 并截图：
+
+```powershell
+pwsh -File scripts/slint-probe.ps1 `
+  -ExePath .\target\ui-check\steamserver-downloader.exe `
+  -Hover 220,180 -Click -ShotPath .\target\ui-check\hover.png
+```
+
+脚本只清理本次启动（或它交接到的）进程，不会按映像名结束其他实例；但如果已有同名实例在运行，
+查找窗口时仍可能选中它，所以请对 `target/` 下的独立副本运行。它依赖交互式桌面，
+`CopyFromScreen` 只能截取屏幕可见区域，因此不适合 CI；也不要把 `-ExePath` 指向正在使用的
+`data/` 目录。
+
 历史验收范围和证据口径见
 [docs/status.md](https://github.com/sky8791-flash/Steamserver-Downloader/blob/main/docs/status.md)。
 该文档记录的是阶段性状态，
@@ -280,7 +294,7 @@ Steamserver-Downloader/
 │  └─ tray.rs             原生 Windows 托盘
 ├─ ui/main.slint          界面与交互布局
 ├─ examples/              下载、更新、恢复和布局探针
-├─ scripts/               依赖引导、发布打包和图标脚本
+├─ scripts/               依赖引导、发布打包、图标与窗口探针脚本
 ├─ assets/                应用图标与预览资源
 ├─ docs/status.md         阶段性实施与验收记录
 ├─ build.ps1              Windows 构建与测试入口
