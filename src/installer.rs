@@ -1302,7 +1302,13 @@ async fn execute_staged(
         ensure_cancel_not_requested(&request.stop_requested)?;
         // Protect user configs before the switch so failure leaves the old
         // installation and staging available for recovery.
-        preserved = preserve_configs(previous, &state.staged_dir, &ProtectionRules::default())?;
+        // The configs live in the current target until the rename below; the
+        // `previous` path does not exist yet at this point.
+        preserved = preserve_configs(
+            &state.target_dir,
+            &state.staged_dir,
+            &ProtectionRules::default(),
+        )?;
         if previous.exists() {
             bail!(
                 "previous-installation path already exists: {}",
