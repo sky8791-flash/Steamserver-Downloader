@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
@@ -17,6 +16,10 @@ use uuid::Uuid;
 
 use crate::process::ProcessSummary;
 use crate::steamcmd::{EventForwarder, SteamcmdManager};
+
+#[derive(Debug, thiserror::Error)]
+#[error("installation stopped")]
+pub struct InstallStopped;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +48,10 @@ pub struct InstallRequest {
     pub app_id: u32,
     pub target_dir: PathBuf,
     pub staging_root: PathBuf,
+    /// Best-effort on-disk size from catalog metadata. When present, the
+    /// installer refuses to start unless the staging volume has this much free
+    /// space plus a safety margin.
+    pub estimated_bytes: Option<u64>,
     pub anonymous: bool,
     pub username: Option<String>,
     pub password: Option<String>,
@@ -66,6 +73,7 @@ impl std::fmt::Debug for InstallRequest {
             .field("app_id", &self.app_id)
             .field("target_dir", &self.target_dir)
             .field("staging_root", &self.staging_root)
+            .field("estimated_bytes", &self.estimated_bytes)
             .field("anonymous", &self.anonymous)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
@@ -977,23 +985,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     validate_no_reparse_path(path)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("atomic write path has no parent"))?;
-    fs::create_dir_all(parent).context("failed to create atomic write parent")?;
-    let temporary = parent.join(format!(
-        ".{}.tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        Uuid::new_v4()
-    ));
-    {
-        let mut file = fs::File::create(&temporary).context("failed to create temporary file")?;
-        file.write_all(bytes)
-            .context("failed to write temporary file")?;
-        file.sync_all().context("failed to sync temporary file")?;
-    }
-    fs::rename(&temporary, path).context("failed to publish atomic file")?;
-    Ok(())
+    crate::fsutil::replace_existing(path, bytes).context("failed to publish atomic file")
 }
 
 fn ensure_cancel_not_requested(stop: &Option<Arc<AtomicBool>>) -> Result<()> {
@@ -1001,7 +993,7 @@ fn ensure_cancel_not_requested(stop: &Option<Arc<AtomicBool>>) -> Result<()> {
         .as_ref()
         .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
     {
-        bail!("installation stopped");
+        return Err(InstallStopped.into());
     }
     Ok(())
 }
@@ -1044,6 +1036,82 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Recovery journals live next to the target's staging root, so a target
+/// outside the portable `data/servers` directory gets its own self-contained
+/// journal and staging tree.
+pub fn recovery_root_for_target(target_dir: &Path) -> Result<PathBuf> {
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| anyhow!("target path has no parent"))?;
+    Ok(parent.join(".staging").join(".recovery"))
+}
+
+const DISK_SPACE_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn ensure_disk_space(probe: &Path, target: &Path, estimated_bytes: Option<u64>) -> Result<()> {
+    let Some(available) = available_disk_bytes(probe) else {
+        return Ok(());
+    };
+    let existing = path_tree_bytes(target).unwrap_or(0);
+    let estimated = estimated_bytes.unwrap_or(0);
+    let required = existing
+        .saturating_add(estimated)
+        .saturating_add(DISK_SPACE_MARGIN_BYTES);
+    if available < required {
+        bail!(
+            "insufficient disk space: need {required} bytes free (target {existing} + download {estimated} + 1 GiB margin), available {available} bytes near {}",
+            probe.display()
+        );
+    }
+    Ok(())
+}
+
+fn path_tree_bytes(path: &Path) -> Result<u64> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error).context("failed to inspect existing installation"),
+    };
+    if metadata.file_type().is_symlink() || metadata.file_attributes() & 0x400 != 0 {
+        bail!("reparse points are not allowed in the installation target");
+    }
+    if metadata.is_file() {
+        return Ok(metadata.len());
+    }
+    let mut total = 0u64;
+    for entry in fs::read_dir(path).context("failed to measure existing installation")? {
+        total = total.saturating_add(path_tree_bytes(&entry?.path())?);
+    }
+    Ok(total)
+}
+
+#[cfg(windows)]
+fn available_disk_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let probe = path
+        .ancestors()
+        .find(|candidate| candidate.exists())
+        .unwrap_or(path);
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(not(windows))]
+fn available_disk_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
 /// Execute a staged installation. The caller must not run two installers for
 /// the same target. Old versions remain untouched until SteamCMD succeeds.
 pub async fn install_server(
@@ -1052,9 +1120,18 @@ pub async fn install_server(
 ) -> Result<InstallSummary> {
     let target = validate_install_target(&request.target_dir)?;
     let staging_root = validate_install_root(&request.staging_root, "staging root")?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create install directory parent {}",
+                parent.display()
+            )
+        })?;
+    }
     let app_id = request.app_id;
     let existing_manifest = find_app_manifest(&target, app_id);
     validate_no_reparse_path(&target)?;
+    ensure_disk_space(&staging_root, &target, request.estimated_bytes)?;
     let is_update = existing_manifest.is_some();
     if target.exists() && !target.is_dir() {
         bail!("target is not a directory: {}", target.display());
@@ -1096,7 +1173,13 @@ pub async fn install_server(
         configs_preserved: false,
         updated_at: now_secs(),
     };
-    let marker = write_recovery_marker(&recovery_root, &state)?;
+    let marker = match write_recovery_marker(&recovery_root, &state) {
+        Ok(marker) => marker,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(error);
+        }
+    };
     let task_directory = request.task_directory.clone();
     let has_event_listener = request
         .events
@@ -1260,7 +1343,7 @@ async fn execute_staged(
         state.phase = InstallPhase::Stopped;
         state.updated_at = now_secs();
         write_recovery_marker(recovery_root, state)?;
-        bail!("installation stopped");
+        return Err(InstallStopped.into());
     }
     if process.exit.timed_out {
         bail!("SteamCMD timed out");
@@ -1328,15 +1411,17 @@ async fn execute_staged(
         write_recovery_marker(recovery_root, state)?;
     }
     ensure_cancel_not_requested(&request.stop_requested)?;
+    let mut empty_target_backup = None;
     if state.target_dir.exists() {
         let mut entries = fs::read_dir(&state.target_dir)
             .context("failed to inspect empty target before publishing")?;
         if entries.next().is_some() {
             bail!("target became non-empty before publishing");
         }
-        let empty_target_backup = staging_path_for(&state.staged_dir, "empty-target");
-        fs::rename(&state.target_dir, &empty_target_backup)
+        let backup = staging_path_for(&state.staged_dir, "empty-target");
+        fs::rename(&state.target_dir, &backup)
             .context("failed to move pre-existing empty target aside")?;
+        empty_target_backup = Some(backup);
     }
     fs::rename(&state.staged_dir, &state.target_dir).with_context(|| {
         format!(
@@ -1344,6 +1429,9 @@ async fn execute_staged(
             state.target_dir.display()
         )
     })?;
+    if let Some(backup) = empty_target_backup {
+        let _ = fs::remove_dir(backup);
+    }
     state.target_published = true;
     state.updated_at = now_secs();
     write_recovery_marker(recovery_root, state)?;
@@ -1362,13 +1450,17 @@ async fn execute_staged(
         .filter(|item| item.action == PreserveAction::ConflictKeptBoth)
         .map(|item| item.relative_path.clone())
         .collect();
+    let published_manifest = manifest_path
+        .strip_prefix(&state.staged_dir)
+        .map(|relative| state.target_dir.join(relative))
+        .unwrap_or(manifest_path);
     Ok(InstallSummary {
         app_id: request.app_id,
         target_dir: state.target_dir.clone(),
         phase: InstallPhase::Completed,
         staged_dir: state.staged_dir.clone(),
         previous_dir: state.previous_dir.clone(),
-        manifest_path: Some(manifest_path),
+        manifest_path: Some(published_manifest),
         preserved,
         conflicts,
         recovery_marker: None,
@@ -1961,5 +2053,15 @@ mod tests {
             staging
         );
         assert!(validate_install_root(Path::new(r"D:\"), "staging root").is_err());
+    }
+
+    #[test]
+    fn disk_preflight_counts_existing_target_tree() {
+        let temp = fixture("disk-tree");
+        fs::create_dir_all(temp.join("nested")).unwrap();
+        fs::write(temp.join("one.bin"), b"1234").unwrap();
+        fs::write(temp.join("nested").join("two.bin"), b"123456").unwrap();
+        assert_eq!(path_tree_bytes(&temp).unwrap(), 10);
+        assert_eq!(path_tree_bytes(&temp.join("missing")).unwrap(), 0);
     }
 }

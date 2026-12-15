@@ -108,10 +108,15 @@ fn run_updater_command() -> Option<i32> {
             return Some(2);
         }
     };
+    if matches!(command, HelperCommand::Help) {
+        println!("{}", updater::HELP_TEXT);
+        return Some(0);
+    }
     let result = match command {
         HelperCommand::Run(arguments) => updater::run_helper(arguments),
         HelperCommand::MarkReady { session_path } => updater::mark_ready(&session_path),
         HelperCommand::Rollback { session_path } => updater::rollback(&session_path),
+        HelperCommand::Help => unreachable!("handled before dispatch"),
     };
     Some(match result {
         Ok(()) => 0,

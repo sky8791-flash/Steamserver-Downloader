@@ -375,6 +375,7 @@ impl CatalogSnapshot {
 pub struct Catalog {
     snapshot: CatalogSnapshot,
     loaded_from_disk: bool,
+    read_only: bool,
     warning: Option<String>,
 }
 
@@ -389,6 +390,7 @@ impl Catalog {
         Self {
             snapshot: CatalogSnapshot::offline_builtin(),
             loaded_from_disk: false,
+            read_only: false,
             warning: None,
         }
     }
@@ -396,6 +398,14 @@ impl Catalog {
     pub fn load(path: &Path) -> Self {
         match Self::try_load(path) {
             Ok(catalog) => catalog,
+            Err(error @ CatalogError::UnsupportedSchema(_)) => {
+                let mut catalog = Self::offline();
+                catalog.read_only = true;
+                catalog.warning = Some(format!(
+                    "catalog uses a newer schema and was left untouched; saving is disabled in this session ({error})"
+                ));
+                catalog
+            }
             Err(error) => {
                 let mut catalog = Self::offline();
                 catalog.warning = Some(format!(
@@ -443,6 +453,7 @@ impl Catalog {
         Ok(Self {
             snapshot,
             loaded_from_disk: true,
+            read_only: false,
             warning,
         })
     }
@@ -457,6 +468,9 @@ impl Catalog {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
         // Persisting must never mutate the in-memory snapshot: a caller that
         // retries after a failed write still sees exactly what the user sees.
         let mut snapshot = self.snapshot.clone();
@@ -519,7 +533,14 @@ impl Catalog {
         self.warning.as_deref()
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn save_custom(&mut self, entry: CatalogEntry) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
         if !entry.is_valid() || !entry.custom {
             return Err(CatalogError::InvalidEntry(entry.app_id));
         }
@@ -532,6 +553,9 @@ impl Catalog {
     }
 
     pub fn remove_custom(&mut self, app_id: u32) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
         let before = self.snapshot.custom.len();
         self.snapshot.custom.retain(|entry| entry.app_id != app_id);
         if self.snapshot.custom.len() == before {
@@ -547,6 +571,9 @@ impl Catalog {
         entry: CatalogEntry,
         path: &Path,
     ) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
         let mut candidate = self.snapshot.clone();
         if !entry.is_valid() || !entry.custom {
             return Err(CatalogError::InvalidEntry(entry.app_id));
@@ -568,6 +595,9 @@ impl Catalog {
         app_id: u32,
         path: &Path,
     ) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
         let mut candidate = self.snapshot.clone();
         let before = candidate.custom.len();
         candidate.custom.retain(|entry| entry.app_id != app_id);
@@ -754,6 +784,8 @@ pub enum CatalogError {
     CustomNotFound(u32),
     #[error("invalid cached metadata for App ID {0}")]
     InvalidMetadata(u32),
+    #[error("catalog is read-only because the file uses a newer schema")]
+    ReadOnly,
 }
 
 /// Kept honest: these entries are offline seeds, not a promise that Valve
@@ -1250,9 +1282,19 @@ mod tests {
         let temp = TempDir::new();
         let path = temp.0.join("catalog.json");
         fs::write(&path, br#"{"schemaVersion":99}"#).unwrap();
-        let catalog = Catalog::load(&path);
+        let mut catalog = Catalog::load(&path);
         assert!(catalog.warning().unwrap().contains("99"));
         assert!(catalog.featured().len() >= 20);
+        assert!(catalog.is_read_only());
+        assert!(matches!(
+            catalog.save_to(&path),
+            Err(CatalogError::ReadOnly)
+        ));
+        assert!(matches!(
+            catalog.save_custom(CatalogEntry::manual(12345, "Server")),
+            Err(CatalogError::ReadOnly)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), br#"{"schemaVersion":99}"#);
     }
 
     #[test]

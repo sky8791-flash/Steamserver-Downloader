@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const CATALOG_FILE: &str = "catalog.json";
 pub const TASKS_FILE: &str = "tasks.json";
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +53,6 @@ pub struct Settings {
     #[serde(alias = "checkUpdates")]
     pub auto_update: bool,
     pub update_channel: UpdateChannel,
-    pub minimize_to_tray: bool,
     pub last_selected_app_id: Option<u32>,
     pub favorites: BTreeSet<u32>,
     pub last_catalog_filter: i32,
@@ -72,7 +72,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: SETTINGS_SCHEMA_VERSION,
             language: "zh-CN".into(),
             theme: Theme::System,
             steamcmd_source: SteamCmdSource::Managed,
@@ -81,7 +81,6 @@ impl Default for Settings {
             save_username: false,
             auto_update: true,
             update_channel: UpdateChannel::Stable,
-            minimize_to_tray: true,
             last_selected_app_id: None,
             favorites: BTreeSet::new(),
             last_catalog_filter: 0,
@@ -270,34 +269,73 @@ pub struct LoadedSettings {
     /// A damaged file was quarantined and defaults are in use.
     pub recovered: bool,
     pub recovery_path: Option<PathBuf>,
+    /// A newer-schema file was left untouched; this session must not save over it.
+    pub read_only: bool,
     pub warning: Option<String>,
 }
 
 pub fn load_settings(path: &Path) -> io::Result<LoadedSettings> {
     match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-            Ok(settings) => Ok(LoadedSettings {
-                settings,
-                recovered: false,
-                recovery_path: None,
-                warning: None,
-            }),
-            Err(error) => {
-                let recovery_path = quarantine_corrupt(path, &bytes)?;
-                Ok(LoadedSettings {
+        Ok(bytes) => {
+            let raw = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    let recovery_path = quarantine_corrupt(path, &bytes)?;
+                    return Ok(LoadedSettings {
+                        settings: Settings::default(),
+                        recovered: true,
+                        recovery_path: Some(recovery_path.clone()),
+                        read_only: false,
+                        warning: Some(format!(
+                            "settings were corrupt and have been reset ({error}); backup: {}",
+                            recovery_path.display()
+                        )),
+                    });
+                }
+            };
+            let schema = raw
+                .get("schemaVersion")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(u64::from(SETTINGS_SCHEMA_VERSION));
+            if schema > u64::from(SETTINGS_SCHEMA_VERSION) {
+                return Ok(LoadedSettings {
                     settings: Settings::default(),
-                    recovered: true,
-                    recovery_path: Some(recovery_path),
+                    recovered: false,
+                    recovery_path: None,
+                    read_only: true,
                     warning: Some(format!(
-                        "settings were corrupt and have been reset ({error})"
+                        "settings use newer schema version {schema}; the file was left untouched and settings are read-only in this session"
                     )),
-                })
+                });
             }
-        },
+            match serde_json::from_value::<Settings>(raw) {
+                Ok(settings) => Ok(LoadedSettings {
+                    settings,
+                    recovered: false,
+                    recovery_path: None,
+                    read_only: false,
+                    warning: None,
+                }),
+                Err(error) => {
+                    let recovery_path = quarantine_corrupt(path, &bytes)?;
+                    Ok(LoadedSettings {
+                        settings: Settings::default(),
+                        recovered: true,
+                        recovery_path: Some(recovery_path.clone()),
+                        read_only: false,
+                        warning: Some(format!(
+                            "settings were corrupt and have been reset ({error}); backup: {}",
+                            recovery_path.display()
+                        )),
+                    })
+                }
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(LoadedSettings {
             settings: Settings::default(),
             recovered: false,
             recovery_path: None,
+            read_only: false,
             warning: None,
         }),
         Err(error) => Err(error),
@@ -327,67 +365,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// file until publication succeeds. If publication fails, the old file is
 /// restored; if restoration itself fails, its backup path is reported.
 pub fn replace_existing(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "replacement destination is not a regular file",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let nonce = unique_nonce(path, "tmp");
-    let temp = parent.join(nonce);
-    let backup = parent.join(unique_nonce(path, "bak"));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        let had_old = match fs::symlink_metadata(path) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error),
-        };
-        if had_old {
-            fs::rename(path, &backup)?;
-        }
-        match fs::rename(&temp, path) {
-            Ok(()) => {
-                if had_old {
-                    let _ = fs::remove_file(&backup);
-                }
-                Ok(())
-            }
-            Err(error) => {
-                if had_old {
-                    if let Err(restore_error) = fs::rename(&backup, path) {
-                        return Err(io::Error::new(
-                            error.kind(),
-                            format!(
-                                "publication failed ({error}); restoring old file failed ({restore_error}); backup retained at {}",
-                                backup.display()
-                            ),
-                        ));
-                    }
-                }
-                Err(error)
-            }
-        }
-    })();
-    let _ = fs::remove_file(&temp);
-    result
+    crate::fsutil::replace_existing(path, bytes)
 }
 
 /// Create a new file without replacing an existing path. Used for corruption
@@ -400,19 +378,6 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.flush()?;
     file.sync_all()
-}
-
-fn unique_nonce(path: &Path, extension: &str) -> String {
-    format!(
-        ".{}.{}.{}.{}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        extension
-    )
 }
 
 /// Copy the damaged bytes into `settings.json.corrupt-<stamp>` and then remove
@@ -661,5 +626,38 @@ mod tests {
         // Legacy pre-UI check_updates files remain readable.
         let legacy: Settings = serde_json::from_str(r#"{"checkUpdates":false}"#).unwrap();
         assert!(!legacy.auto_update);
+    }
+
+    #[test]
+    fn future_settings_schema_is_preserved_and_marked_read_only() {
+        let temp = TempDir::new();
+        let path = temp.0.join(SETTINGS_FILE);
+        let original = br#"{"schemaVersion":99,"futureField":true}"#;
+        fs::write(&path, original).unwrap();
+        let loaded = load_settings(&path).unwrap();
+        assert!(loaded.read_only);
+        assert!(!loaded.recovered);
+        assert!(loaded.recovery_path.is_none());
+        assert!(loaded
+            .warning
+            .as_deref()
+            .is_some_and(|text| text.contains("99")));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn corrupt_settings_report_recovery_path() {
+        let temp = TempDir::new();
+        let path = temp.0.join(SETTINGS_FILE);
+        fs::write(&path, b"{not json").unwrap();
+        let loaded = load_settings(&path).unwrap();
+        assert!(loaded.recovered);
+        assert!(!loaded.read_only);
+        let backup = loaded.recovery_path.unwrap();
+        assert!(backup.is_file());
+        assert!(loaded
+            .warning
+            .as_deref()
+            .is_some_and(|text| text.contains(&backup.display().to_string())));
     }
 }

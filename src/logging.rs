@@ -15,8 +15,8 @@ pub const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
 pub const TASK_LOG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub const REDACTED: &str = "[REDACTED]";
 
-/// Delete expired task logs and rotated archives. Only regular `.log` files
-/// are eligible, so diagnostics JSON and unrelated files remain untouched.
+/// Delete expired task logs, rotated archives and per-run `script-*`
+/// directories. Diagnostics JSON and unrelated files remain untouched.
 pub fn cleanup_old_logs(dir: &Path, retention: Duration) -> io::Result<usize> {
     if !dir.is_dir() {
         return Ok(0);
@@ -27,10 +27,18 @@ pub fn cleanup_old_logs(dir: &Path, retention: Duration) -> io::Result<usize> {
     let mut removed = 0usize;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        let file_type = entry.file_type()?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if file_type.is_dir() && name.starts_with("script-") {
+            if entry.metadata()?.modified()? < cutoff {
+                fs::remove_dir_all(entry.path())?;
+                removed += 1;
+            }
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !file_type.is_file() {
+            continue;
+        }
         if !(name.ends_with(".log")
             || name
                 .rsplit_once(".log.")
@@ -503,6 +511,16 @@ mod tests {
         assert!(!archive.exists());
         assert!(current.exists());
         assert!(diagnostic.exists());
+    }
+
+    #[test]
+    fn cleanup_removes_expired_script_directories() {
+        let temp = TempDir::new();
+        let script = temp.0.join("script-expired");
+        fs::create_dir_all(&script).unwrap();
+        fs::write(script.join("job.cfg"), b"data").unwrap();
+        assert_eq!(cleanup_old_logs(&temp.0, Duration::ZERO).unwrap(), 1);
+        assert!(!script.exists());
     }
 
     #[test]

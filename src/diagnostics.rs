@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -254,33 +254,7 @@ pub fn diagnostics_json(diagnostics: &Diagnostics) -> Result<String, Diagnostics
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), DiagnosticsError> {
-    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let backup = path.with_extension(format!("{}.old", uuid::Uuid::new_v4()));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        match fs::rename(path, &backup) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        if let Err(error) = fs::rename(&temporary, path) {
-            let _ = fs::rename(&backup, path);
-            return Err(error);
-        }
-        let _ = fs::remove_file(&backup);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-        let _ = fs::remove_file(&backup);
-    }
-    result.map_err(Into::into)
+    crate::fsutil::replace_existing(path, bytes).map_err(Into::into)
 }
 
 fn absolute_display_path(path: &Path) -> PathBuf {
@@ -1064,5 +1038,18 @@ mod tests {
             .unwrap();
             assert_eq!(diagnostics.application.name, APP_NAME);
         });
+    }
+
+    #[test]
+    fn atomic_export_refuses_directory_and_replaces_existing_file() {
+        let dir = TestDir::new();
+        let destination = dir.0.join("diagnostics.json");
+        fs::create_dir_all(&destination).unwrap();
+        assert!(atomic_write(&destination, b"{}").is_err());
+        assert!(destination.is_dir());
+        fs::remove_dir(&destination).unwrap();
+        fs::write(&destination, b"old").unwrap();
+        atomic_write(&destination, b"new").unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
     }
 }

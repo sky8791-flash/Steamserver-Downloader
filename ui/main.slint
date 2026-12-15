@@ -13,10 +13,6 @@ export struct GameItem {
     version: string,
     featured: bool,
     favorite: bool,
-    // Whether anyone has confirmed this entry downloads anonymously on Windows.
-    // The offline seed never claims this, so it must stay visible as "unverified"
-    // rather than silently implying a tested path.
-    verified: bool,
 }
 
 export struct TaskItem {
@@ -171,6 +167,10 @@ export struct UiText {
     update-wait-task: string,
     update-stop-all: string,
     update-cancel: string,
+    steam-conflict-title: string,
+    steam-conflict-body: string,
+    steam-conflict-continue: string,
+    steam-conflict-cancel: string,
     export-diagnostics: string,
     quit-app: string,
     view-logs: string,
@@ -778,6 +778,7 @@ export component MainWindow inherits Window {
     in-out property <float> updater-progress: 0;
     in-out property <bool> update-ready: false;
     in-out property <bool> update-confirm-open: false;
+    in-out property <bool> steam-conflict-open: false;
     in-out property <bool> exit-confirm-open: false;
     in-out property <bool> feedback-open: false;
     in-out property <string> feedback-title;
@@ -830,6 +831,8 @@ export component MainWindow inherits Window {
     callback update-wait();
     callback update-stop();
     callback update-cancel();
+    callback steam-conflict-continue();
+    callback steam-conflict-cancel();
     callback save-custom();
     callback remove-custom(int);
     callback settings-changed();
@@ -1120,18 +1123,6 @@ export component MainWindow inherits Window {
                                         font-size: 11px;
                                         overflow: elide;
                                     }
-                                    // 未在 Windows 上实测过匿名下载的条目标一个弱化的
-                                    // 问号；离线种子全部如此，所以它必须是低调的。
-                                    if !game.verified : Text {
-                                        x: parent.width - (game.featured ? 60px : 84px) + 14px;
-                                        y: 26px;
-                                        width: 12px;
-                                        text: "?";
-                                        color: Skin.ink-3;
-                                        font-size: 11px;
-                                        horizontal-alignment: center;
-                                    }
-
                                     row-touch := TouchArea {
                                         mouse-cursor: pointer;
                                         clicked => { root.select-game(i); }
@@ -1965,6 +1956,90 @@ export component MainWindow inherits Window {
                         text: root.labels.update-cancel;
                         quiet: true;
                         clicked => { root.update-cancel(); }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.steam-conflict-open : Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000066;
+
+        TouchArea {
+            clicked => {
+                root.steam-conflict-open = false;
+                root.steam-conflict-cancel();
+            }
+        }
+
+        Rectangle {
+            x: (parent.width - 440px) / 2;
+            y: (parent.height - 232px) / 2;
+            width: 440px;
+            height: 232px;
+            background: Skin.surface;
+            border-width: 1px;
+            border-color: Skin.line;
+            border-radius: 6px;
+            forward-focus: steam-conflict-scope;
+
+            TouchArea { }
+
+            steam-conflict-scope := FocusScope {
+                x: 0;
+                y: 0;
+                width: 0;
+                height: 0;
+                focus-on-click: false;
+                focus-on-tab-navigation: false;
+                key-pressed(event) => {
+                    if (event.text == Key.Escape) {
+                        root.steam-conflict-open = false;
+                        root.steam-conflict-cancel();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+
+                Text {
+                    text: root.labels.steam-conflict-title;
+                    color: Skin.ink;
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Hint {
+                    text: root.labels.steam-conflict-body;
+                    height: 58px;
+                    wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; background: transparent; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    Action {
+                        text: root.labels.steam-conflict-continue;
+                        clicked => {
+                            root.steam-conflict-open = false;
+                            root.steam-conflict-continue();
+                        }
+                    }
+                    Action {
+                        text: root.labels.steam-conflict-cancel;
+                        primary: true;
+                        clicked => {
+                            root.steam-conflict-open = false;
+                            root.steam-conflict-cancel();
+                        }
                     }
                 }
             }

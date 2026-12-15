@@ -27,6 +27,20 @@ const DOWNLOAD_BUFFER_SIZE: usize = 64 * 1024;
 pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(90);
 pub const DEFAULT_PROCESS_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_STABLE_WINDOW: Duration = Duration::from_secs(2);
+pub const HELP_TEXT: &str = "\
+Steamserver-Downloader
+
+Usage:
+  steamserver-downloader.exe
+      Open the desktop application.
+  steamserver-downloader.exe --help
+      Show this help.
+
+Updater helper options are reserved for the application itself:
+  --session <path> --parent-pid <pid> [--wait-seconds N] [--health-seconds N]
+  [--stable-seconds N] [--launch]
+  --mark-ready --session <path>
+  --rollback --session <path>";
 
 #[derive(Debug, Error)]
 pub enum UpdateError {
@@ -201,7 +215,8 @@ impl GitHubClient {
         let repository = Repository::parse(&repository.into())?;
         let mut builder = Client::builder()
             .user_agent(USER_AGENT)
-            .connect_timeout(Duration::from_secs(15));
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(30));
         if let Some(proxy_url) = proxy_url.map(str::trim).filter(|value| !value.is_empty()) {
             builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|error| {
                 UpdateError::Configuration(format!("invalid proxy URL {proxy_url:?}: {error}"))
@@ -284,8 +299,7 @@ impl GitHubClient {
             .await?;
         let status = response.status();
         if !status.is_success() {
-            let message = response
-                .text()
+            let message = read_limited_text(response, 64 * 1024)
                 .await
                 .unwrap_or_else(|_| "empty GitHub error response".into());
             return Err(UpdateError::GitHub {
@@ -408,6 +422,7 @@ async fn expected_checksum(
             .http
             .get(checksum_url)
             .header("Accept", "application/octet-stream")
+            .timeout(Duration::from_secs(30))
             .send()
             .await?;
         if !response.status().is_success() {
@@ -416,12 +431,38 @@ async fn expected_checksum(
                 message: format!("checksum asset {} download failed", checksum_asset.name),
             });
         }
-        let content = response.text().await?;
+        let content = read_limited_text(response, 1024 * 1024).await?;
         if let Some(checksum) = checksum_for_asset(&content, &asset.name) {
             return normalize_sha256(&checksum);
         }
     }
     Err(UpdateError::MissingChecksum)
+}
+
+async fn read_limited_text(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<String, UpdateError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(UpdateError::Configuration(format!(
+            "HTTP response exceeds the {limit}-byte safety limit"
+        )));
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(UpdateError::Configuration(format!(
+                "HTTP response exceeds the {limit}-byte safety limit"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn stream_to_hashed_file<S, B>(
@@ -541,6 +582,8 @@ pub struct UpdateSession {
     pub started_at: String,
     pub updated_at: String,
     pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub result_reported: bool,
 }
 
 impl UpdateSession {
@@ -592,6 +635,7 @@ impl UpdateSession {
             started_at: now.clone(),
             updated_at: now,
             failure_reason: None,
+            result_reported: false,
         })
     }
 
@@ -688,37 +732,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let backup = path.with_extension(format!("{}.old", uuid::Uuid::new_v4()));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        match fs::rename(path, &backup) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        if let Err(error) = fs::rename(&temporary, path) {
-            let _ = fs::rename(&backup, path);
-            return Err(error);
-        }
-        let _ = fs::remove_file(&backup);
-        Ok(())
-    })();
-    if result.is_err() {
-        // A failed publication must retain the only old copy if restoration also
-        // failed. Never destroy recovery data while reporting the original error.
-        let _ = fs::remove_file(&temporary);
-        if !backup.exists() || path.exists() {
-            let _ = fs::remove_file(&backup);
-        }
-    }
-    result.map_err(Into::into)
+    crate::fsutil::replace_existing(path, bytes).map_err(Into::into)
 }
 
 fn replace_existing_file(source: &Path, target: &Path) -> Result<(), UpdateError> {
@@ -771,20 +785,67 @@ fn replace_existing_file(source: &Path, target: &Path) -> Result<(), UpdateError
 /// helper still runs from it, so every successful update leaves one backup
 /// behind next to the program file. Once no process runs from it (always true
 /// for the next main-process launch) it is pure garbage.
-pub fn cleanup_stale_backups(exe_dir: &Path) -> usize {
+pub fn cleanup_stale_backups(exe_dir: &Path, executable_name: &str) -> usize {
     let Ok(entries) = fs::read_dir(exe_dir) else {
         return 0;
     };
+    let prefix = format!("{}.", executable_name.to_ascii_lowercase());
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("Steamserver-Downloader.exe.")
-            && name.ends_with(".old")
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(&prefix)
+            && lower.ends_with(".old")
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
             && fs::remove_file(entry.path()).is_ok()
         {
             removed += 1;
         }
+    }
+    removed
+}
+
+/// Remove old downloaded update assets while preserving the asset referenced by
+/// an in-flight update session. Empty tag directories are removed as well.
+pub fn cleanup_old_update_downloads(
+    updates_dir: &Path,
+    retention: Duration,
+    keep: Option<&Path>,
+) -> usize {
+    if !updates_dir.is_dir() {
+        return 0;
+    }
+    let cutoff = SystemTime::now()
+        .checked_sub(retention)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut removed = 0usize;
+    let Ok(tags) = fs::read_dir(updates_dir) else {
+        return 0;
+    };
+    for tag in tags.flatten() {
+        if !tag.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(tag.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            if keep.is_some_and(|keep| keep == file.path()) {
+                continue;
+            }
+            let old = file
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified < cutoff);
+            if old && fs::remove_file(file.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        let _ = fs::remove_dir(tag.path());
     }
     removed
 }
@@ -985,10 +1046,27 @@ impl HelperPlan {
     /// Launch the helper as an independent process and return immediately.
     pub fn spawn(&self) -> Result<u32, UpdateError> {
         let mut command = self.command();
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        command.stdin(Stdio::null());
+        let log_path = self
+            .session_path
+            .parent()
+            .and_then(Path::parent)
+            .map(|data| data.join("logs").join("update-helper.log"));
+        let log = log_path.and_then(|path| {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).ok()?;
+            }
+            OpenOptions::new().create(true).append(true).open(path).ok()
+        });
+        if let Some(log) = log {
+            let stderr = log
+                .try_clone()
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            command.stdout(Stdio::from(log)).stderr(stderr);
+        } else {
+            command.stdout(Stdio::null()).stderr(Stdio::null());
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1007,6 +1085,8 @@ pub enum HelperCommand {
     MarkReady { session_path: PathBuf },
     /// Roll back the current update session.
     Rollback { session_path: PathBuf },
+    /// Print command-line help and exit without starting the GUI.
+    Help,
 }
 
 #[derive(Debug, Clone)]
@@ -1095,7 +1175,7 @@ where
             "--launch" => launch = true,
             "--mark-ready" => mark_ready = true,
             "--rollback" => rollback = true,
-            "--help" | "-h" => return Ok(None),
+            "--help" | "-h" => return Ok(Some(HelperCommand::Help)),
             other => {
                 return Err(UpdateError::Configuration(format!(
                     "unknown updater argument {other:?}"
@@ -1198,15 +1278,15 @@ where
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    session.phase = UpdatePhase::Verifying;
-    session.touch();
-    store.save(&session)?;
-    verify_file_sha256(&session.new_exe, &session.expected_sha256)?;
-    session.phase = UpdatePhase::BackingUp;
-    session.touch();
-    store.save(&session)?;
     let launched_child_slot = std::cell::RefCell::new(None);
     let result = (|| -> Result<(), UpdateError> {
+        session.phase = UpdatePhase::Verifying;
+        session.touch();
+        store.save(&session)?;
+        verify_file_sha256(&session.new_exe, &session.expected_sha256)?;
+        session.phase = UpdatePhase::BackingUp;
+        session.touch();
+        store.save(&session)?;
         ensure_valid_backup(&mut session, &store)?;
         session.phase = UpdatePhase::Replacing;
         session.touch();
@@ -1285,8 +1365,13 @@ where
     }
     session.phase = UpdatePhase::Completed;
     session.failure_reason = None;
+    session.result_reported = false;
     session.touch();
     store.save(&session)?;
+    let _ = fs::remove_file(&session.new_exe);
+    if let Some(parent) = session.new_exe.parent() {
+        let _ = fs::remove_dir(parent);
+    }
     let _ = fs::remove_file(&session.backup_exe);
     let _ = fs::remove_file(&session.ready_marker);
     Ok(())
@@ -1757,6 +1842,66 @@ mod tests {
     }
 
     #[test]
+    fn helper_verification_failure_records_failed_instead_of_staying_verifying() {
+        let dir = test_dir();
+        let mut session = make_test_session(&dir, b"expected-new");
+        fs::write(&session.new_exe, b"corrupted-new").unwrap();
+        fs::write(&session.old_exe, b"old").unwrap();
+        session.phase = UpdatePhase::WaitingForExit;
+        let store = SessionStore::new(&dir);
+        store.save(&session).unwrap();
+        let result = run_helper_with(
+            HelperArguments {
+                session_path: store.path().to_owned(),
+                parent_pid: u32::MAX,
+                wait_timeout: Duration::ZERO,
+                health_timeout: Duration::from_secs(1),
+                stable_window: Duration::ZERO,
+                launch: false,
+            },
+            || false,
+        );
+        assert!(result.is_err());
+        let stored = store.load().unwrap().unwrap();
+        assert_eq!(stored.phase, UpdatePhase::Failed);
+        assert!(stored.failure_reason.is_some());
+        assert_eq!(fs::read(&session.old_exe).unwrap(), b"old");
+    }
+
+    #[test]
+    fn stale_backup_cleanup_matches_case_and_renamed_executable() {
+        let dir = test_dir();
+        let stale = ["steamserver-downloader.exe.abc.old", "Renamed.exe.def.OLD"];
+        for name in stale {
+            fs::write(dir.join(name), b"stale").unwrap();
+        }
+        fs::write(dir.join("unrelated.exe.abc.old"), b"keep").unwrap();
+        assert_eq!(cleanup_stale_backups(&dir, "steamserver-downloader.exe"), 1);
+        assert!(!dir.join(stale[0]).exists());
+        assert!(dir.join(stale[1]).exists());
+        assert_eq!(cleanup_stale_backups(&dir, "renamed.exe"), 1);
+        assert!(!dir.join(stale[1]).exists());
+        assert!(dir.join("unrelated.exe.abc.old").exists());
+    }
+
+    #[test]
+    fn old_update_downloads_are_removed_but_active_asset_is_kept() {
+        let dir = test_dir();
+        let tag = dir.join("updates/v1.0.0");
+        fs::create_dir_all(&tag).unwrap();
+        let active = tag.join("active.exe");
+        let old = tag.join("old.exe");
+        fs::write(&active, b"active").unwrap();
+        fs::write(&old, b"old").unwrap();
+        assert_eq!(
+            cleanup_old_update_downloads(&dir.join("updates"), Duration::ZERO, Some(&active)),
+            1
+        );
+        assert!(active.exists());
+        assert!(!old.exists());
+    }
+
+    #[test]
     fn child_exit_code_is_observed() {
         let current_exe = std::env::current_exe().unwrap();
         // Reason for the filter change: libtest's `--exact` compares against the
@@ -1951,6 +2096,10 @@ mod tests {
             HelperCommand::MarkReady { .. }
         ));
         assert!(parse_cli(["helper"]).unwrap().is_none());
+        assert!(matches!(
+            parse_cli(["helper", "--help"]).unwrap().unwrap(),
+            HelperCommand::Help
+        ));
     }
 
     #[test]

@@ -17,7 +17,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
+    PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
@@ -26,8 +27,9 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetExitCodeProcess, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
+    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
 };
 
 /// A successful SteamCMD root exit can leave a short-lived helper holding the
@@ -651,7 +653,7 @@ impl ManagedChild {
             .kill_on_drop(true);
         #[cfg(windows)]
         {
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            command.creation_flags(0x0800_0000 | CREATE_SUSPENDED); // CREATE_NO_WINDOW
         }
         let child = command.spawn().with_context(|| {
             format!(
@@ -665,6 +667,13 @@ impl ManagedChild {
             let _ = managed.job.terminate();
             "failed to assign child to Windows Job Object"
         })?;
+        #[cfg(windows)]
+        if let Err(error) = resume_process_threads(managed.id())
+            .with_context(|| format!("failed to resume process {}", managed.id()))
+        {
+            let _ = managed.job.terminate();
+            return Err(error);
+        }
         Ok(managed)
     }
 
@@ -831,6 +840,105 @@ impl ManagedChild {
 
     pub fn terminate(&self) -> Result<()> {
         self.job.terminate_and_wait()
+    }
+}
+
+/// Resume every thread of a process created with `CREATE_SUSPENDED`. Resuming
+/// only after `AssignProcessToJobObject` succeeded closes the child-escape
+/// window while retaining the Job Object kill-on-close guarantee.
+#[cfg(windows)]
+fn resume_process_threads(process_id: u32) -> std::io::Result<usize> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut resumed = 0usize;
+    let mut ok = unsafe { Thread32First(snapshot, &mut entry) };
+    let mut failure = None;
+    while ok != 0 {
+        if entry.th32OwnerProcessID == process_id {
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                failure = Some(std::io::Error::last_os_error());
+                break;
+            }
+            let previous = unsafe { ResumeThread(thread) };
+            let error = (previous == u32::MAX).then(std::io::Error::last_os_error);
+            unsafe { CloseHandle(thread) };
+            if let Some(error) = error {
+                failure = Some(error);
+                break;
+            }
+            resumed += 1;
+        }
+        ok = unsafe { Thread32Next(snapshot, &mut entry) };
+    }
+    unsafe { CloseHandle(snapshot) };
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if resumed == 0 {
+        return Err(std::io::Error::other(
+            "no suspended threads were found for the spawned process",
+        ));
+    }
+    Ok(resumed)
+}
+
+/// Return whether a live process with this image name exists. Used for the
+/// account-login warning when the desktop Steam client is already running.
+pub fn is_process_running(image_name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot.is_null() {
+            return false;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+        let mut found = false;
+        while ok != 0 {
+            let name = String::from_utf16_lossy(
+                &entry
+                    .szExeFile
+                    .into_iter()
+                    .take_while(|unit| *unit != 0)
+                    .collect::<Vec<_>>(),
+            );
+            if name.eq_ignore_ascii_case(image_name) {
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                        0,
+                        entry.th32ProcessID,
+                    )
+                };
+                if !handle.is_null() {
+                    let mut exit_code = 0u32;
+                    found = unsafe { GetExitCodeProcess(handle, &mut exit_code) } != 0
+                        && exit_code == 259;
+                    unsafe { CloseHandle(handle) };
+                    if found {
+                        break;
+                    }
+                }
+            }
+            ok = unsafe { Process32NextW(snapshot, &mut entry) };
+        }
+        unsafe { CloseHandle(snapshot) };
+        found
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = image_name;
+        false
     }
 }
 

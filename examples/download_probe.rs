@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
             app_id,
             target_dir: target.clone(),
             staging_root: staging_root.clone(),
+            estimated_bytes: None,
             anonymous: true,
             username: None,
             password: None,

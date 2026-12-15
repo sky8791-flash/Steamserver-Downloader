@@ -39,8 +39,12 @@ try {
     if ($Test) {
         cargo test
     } else {
-        $flags = if ($Mode -eq 'release') { '--release' } else { '' }
-        cargo build $flags
+        if ($Mode -eq 'release') {
+            cargo build --release
+        } else {
+            cargo build
+        }
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
         Write-Host "Binary: $root\target\$Mode\steamserver-downloader.exe"
     }
 }

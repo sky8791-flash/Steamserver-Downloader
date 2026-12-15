@@ -1,6 +1,6 @@
 # 实施状态
 
-更新：2026-12-12（v0.1.5）
+更新：2026-12-15（v0.1.6）
 
 本文是“现在完成到什么程度”的权威入口。`architecture.md` 描述设计边界与约束，
 不把临时修复写成架构；`fix-history.md` 按时间倒序保留故障、根因和验证过程。
@@ -20,6 +20,10 @@
 - 未完成：更新时配置冲突场景与异常退出后恢复、普通桌面会话托盘菜单点击、2026-12-07 之后界面的
   真实窗口复验，以及两项专项单测（启动过滤 Completed journal、恢复队列写失败时保留 journal）。
   这些项目不以“代码已写”或“单元测试通过”代替真机验收。
+- 2026-12-15 按全面审阅优先级完成功能与架构修复：自定义安装目录恢复模型、真实进度节流、
+  队列/设置/恢复状态一致性、未来 schema 只读保护、更新失败反馈、Job Object 无竞态启动、
+  双语文案、磁盘预检、10 分钟停滞提示、Steam 客户端确认与同目录恢复门闩；
+  `cargo test` 193 个单元测试 + 2 个 `fake_steamcmd` 集成测试通过，Clippy 无告警。
 - 暂缓：账号登录 + Steam Guard（需真实账号凭据，按用户决定暂缓）、干净 Windows 运行库
   （需干净环境，按用户决定暂缓）、中文输入法人工输入（按用户决定暂缓）。私有 Beta 真机
   下载实测暂缓，降级为“代码链路 + 单元测试”口径：Beta 密码只经 stdin、不写命令行、
@@ -70,8 +74,8 @@
 - [x] 精选/自定义目录、App ID 精确匹配、7 天元数据缓存、迟到响应不回退缓存。
 - [x] 47 条离线精选服务端、公共分支 build id 版本列与 6 小时缓存。
 - [x] 状态机（仅 Finalizing 可完成）、FIFO 单任务队列、暂停、持久化、启动时活动任务转 Interrupted。
-- [x] 进度写盘节流：`update_progress()` 仍逐条更新内存，但百分比变化不足 0.5 且字节/速度未变时
-      不重写 `tasks.json`，避免每个 SteamCMD 进度行都触发写盘与 fsync（1bdf84f，含专项单测）。
+- [x] 进度写盘节流：`update_progress()` 仍逐条更新内存，但仅在百分比变化至少 0.5 或距离上次
+      持久化满 1 秒时重写 `tasks.json`；真实 SteamCMD 每行都会变化的字节/速度不再绕过节流。
 - [x] 中英文、外部语言包覆盖与中文回退、20 MiB 日志滚动、脱敏（含 JSON/引号键/`sessionId`）。
 - [x] 自定义条目可单独删除（列表行内 `×`），删除后立即持久化，内置精选不可删。
 - [x] 应用日志 `data/logs/app.log`（tracing + `RUST_LOG` 覆盖）。
@@ -193,17 +197,40 @@
 - [x] CI 工作流通过 `actionlint 1.7.12` 校验。
 - [x] 真实 GitHub Release 资产联调：查询 `v0.1.0`、经 GitHub API asset 端点下载 EXE，SHA-256 校验通过。
 
+## 2026-12-15 全面审阅修复
+
+- [x] 恢复 journal 与目标目录解耦：每个目标父目录使用独立 `.staging/.recovery`，默认目录、
+  自定义安装目录、自定义 `servers_root` 均通过集成安装测试；marker 写失败清理新暂存目录。
+- [x] 进度写盘只在百分比变化 ≥ 0.5 或满 1 秒时发生，真实字节/速度变化仍实时留在内存。
+- [x] `Queued -> Failed` 配置失败路径、设置写盘失败事务回滚、恢复清理失败不留下幽灵门闩、
+  运行中任务失败后即时重载 journal、同目录未恢复时禁止新任务与重试。
+- [x] 设置/目录未来 schema 保留原文件并进入只读；损坏设置显示原备份路径；更新 helper 的
+  前置校验与终态写入统一收口，启动后显示一次更新成功/回滚/失败结果。
+- [x] 账号任务隐藏无意义重试并返回明确原因；Managed 模式不被失效的手动 SteamCMD 旧路径阻断；
+  Steam 客户端运行弹 440px 确认面板，默认取消；英文模式不再出现 `app.rs` 硬编码中文提示。
+- [x] 磁盘预检计入目标已用空间、下载预估和 1 GiB 余量；10 分钟无进展提示一次；删除未使用的
+  `minimize_to_tray` 字段；Job Object 改为 `CREATE_SUSPENDED` 分配后再恢复线程。
+- [x] P3 清理：大小写无关的孤儿备份与改名程序备份、统一原子替换工具、诊断写失败保留备份、
+  Windows 保留设备名/ADS/大小写路径重叠、空目标目录清理、`script-*` 清理、旧下载清理、
+  顶层隐藏托盘窗口、`--help` 不启动 GUI、HTTP 读取/总超时、校验和响应 1 MiB 实际限流、
+  类型化停止状态。
+- [x] 架构与测试：后台任务执行提取到 `src/app_worker.rs`；设置、目录、凭证、诊断、更新与
+  安装统一使用 `src/fsutil.rs`；新增设置/恢复/队列/路径/更新/进程与完整安装回归测试。
+
 ## 验证证据
 
 ```text
-cargo fmt --all -- --check  → 通过（2026-12-12）
-cargo check --all-targets --locked --offline → 0 error / 0 warning
-cargo clippy --all-targets --locked --offline -- -D warnings → 通过
-cargo test --locked --offline → 172 passed; 0 failed（2026-12-12，v0.1.3；需 build.ps1 的 CARGO_PROFILE_DEV_DEBUG=0）
-cargo build --locked --offline --release → target/release/steamserver-downloader.exe
-恢复 journal 生命周期      → 成功退役、写队列优先与不可发布目标均有回归测试；两项故障注入测试仍待补
+cargo fmt --all -- --check  → 通过（2026-12-15）
+cargo clippy --all-targets --locked --offline -- -D warnings → 通过（2026-12-15）
+cargo test --locked --offline → 193 单元 + 2 集成 passed; 0 failed（2026-12-15，v0.1.6；需 build.ps1 的 CARGO_PROFILE_DEV_DEBUG=0）
+pwsh -File build.ps1 -Mode release → target/release/steamserver-downloader.exe（2026-12-15）
+release --help → 输出用法帮助并 exit 0，不启动 GUI
+恢复 journal 生命周期      → 成功退役、写队列优先、不可发布目标、运行中重载、同目录门闩与
+                              清理失败故障注入均有回归测试
 Finalizing exit 7 修复      → `bootstrap_exit_without_live_successor_does_not_hang_the_job` 通过
-进度写盘节流                → `sub_step_progress_advances_memory_without_rewriting_the_file` 通过
+进度写盘节流                → `sub_step_progress_advances_memory_without_rewriting_the_file` 覆盖真实字节变化与 1 秒兜底
+自定义目录安装              → `install_integration` 覆盖默认目录、自定义目录、自定义 servers_root 与 marker 失败清理
+Steam 客户端确认面板        → 真实窗口 440px 居中，无重叠；取消后无 tasks.json/任务记录
 类型筛选 / 体积解析         → `genre_filter_narrows_and_never_offers_the_generic_marker`、
                               `windows_size_matches_the_measured_size_on_disk` 等相关单测通过
 actionlint 1.7.12            → 通过

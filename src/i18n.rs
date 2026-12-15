@@ -357,7 +357,7 @@ fn builtin(language: Language, key: &str) -> Option<&'static str> {
         "task.logs" => "Task log",
         "task.empty_tasks" => "No tasks yet. Choose a server on the Download page, then start it.",
         "task.recovery_required" => "Recovery required",
-        "task.recovery_hint_ready" => "Queued and finished tasks can be removed; failed, stopped, or interrupted tasks can be retried.",
+        "task.recovery_hint_ready" => "Queued and finished tasks can be removed; failed, stopped, or interrupted anonymous tasks can be retried. Account tasks must be created again.",
         "task.recovery_hint_pending" => "{count} unfinished installation(s) need handling: use Handle… on the task row.",
         "recovery.title" => "Installation unfinished",
         "recovery.body" => "The last update stopped while switching directories, so half-finished files are still on disk. Choose how to close it out; the app will not decide for you.",
@@ -380,6 +380,8 @@ fn builtin(language: Language, key: &str) -> Option<&'static str> {
         "recovery.done_discard" => "Staging files were cleaned up. The task record was kept so you can retry or delete it.",
         "recovery.retry_blocked" => "Choose how to close it out under Handle… before retrying this task.",
         "recovery.not_needed" => "This task does not need recovery.",
+        "recovery.start_blocked" => "An unfinished installation exists for this directory. Use Handle… before starting a new task.",
+        "recovery.retry_blocked_detail" => "An unfinished installation recovery is still recorded for {path}. Resolve it with Handle… before retrying.",
         "task.auto_retry_once" => "Retry once",
         "version.unknown" => "Version unknown",
         "version.latest" => "Latest build {build}",
@@ -441,12 +443,19 @@ fn builtin(language: Language, key: &str) -> Option<&'static str> {
         "settings.channel.stable" => "Stable",
         "settings.channel.preview" => "Preview",
         "settings.save_username" => "Save username",
-        "settings.minimize_tray" => "Minimize to taskbar during downloads",
         "settings.about" => "About",
         "settings.diagnostics" => "Export diagnostics",
         "settings.manual_path" => "SteamCMD executable",
         "settings.saved" => "Settings saved",
         "settings.save_failed" => "Settings save failed: {detail}",
+        "settings.read_only" => "Settings use a newer schema version. The file was left unchanged and settings are read-only in this session.",
+        "settings.recovered_warning" => "Settings were damaged and reset to defaults. The damaged file was kept at {path}.",
+        "settings.warning_title" => "Settings were not loaded normally",
+        "settings.error.manual_path_required" => "Manual mode requires the full path to steamcmd.exe.",
+        "settings.error.manual_path_absolute" => "SteamCMD path must be absolute: {path}.",
+        "settings.error.manual_path_missing" => "SteamCMD path does not exist or is not a file: {path}.",
+        "settings.error.root_absolute" => "Server root must be an absolute path: {path}.",
+        "settings.error.proxy_invalid" => "Invalid proxy URL: {detail}.",
         "settings.language_changed" => "Language changed",
         "settings.credentials_cleared" => "Saved credentials cleared",
         "settings.password_clear_hint" => "Leave the password empty to keep the saved password. Use Clear saved credentials to remove it.",
@@ -462,6 +471,17 @@ fn builtin(language: Language, key: &str) -> Option<&'static str> {
         "update.wait_task" => "Wait for current task",
         "update.stop_all" => "Stop all and update",
         "update.cancel" => "Cancel",
+        "steam.conflict_title" => "Steam is already running",
+        "steam.conflict_body" => "SteamCMD may sign this account out of the desktop Steam client. Continue only if being signed out is acceptable.",
+        "steam.conflict_continue" => "Continue anyway",
+        "steam.conflict_cancel" => "Cancel task",
+        "update.result.completed_title" => "Update completed",
+        "update.result.completed_body" => "The application was updated to {version}.",
+        "update.result.rolled_back_title" => "Update rolled back",
+        "update.result.rolled_back_body" => "The update did not pass its health check, so the previous version {version} was restored. Reason: {reason}",
+        "update.result.failed_title" => "Update failed",
+        "update.result.failed_body" => "The update did not complete. Reason: {reason}",
+        "update.result.unknown_reason" => "no reason was recorded",
         "action.show_previous_logs" => "Show previous logs",
         "action.hide_logs" => "Hide log history",
         "task.no_logs" => "(No logs yet)",
@@ -475,6 +495,27 @@ fn builtin(language: Language, key: &str) -> Option<&'static str> {
         "notice.task_removed" => "Task record removed: {name}",
         "notice.pending_recoveries" => "{count} unfinished installation(s) found. Use Handle… on the task page to choose how to close them out.",
         "notice.queue_paused" => "Queue is paused",
+        "notice.catalog_cache_cleared" => "Cleared {count} cached metadata entries.",
+        "notice.versions_updated" => "Version information updated for {count} server(s).",
+        "notice.versions_partial" => "Version information updated for {fetched}; {failed} could not be fetched.",
+        "notice.versions_unavailable" => "Version information is temporarily unavailable; previous results were kept.",
+        "notice.versions_not_saved" => "Version data was updated in memory but could not be saved: {detail}",
+        "notice.favorite_save_failed" => "Could not save favorites: {detail}",
+        "notice.choose_server_first" => "Choose a server above before selecting its installation directory.",
+        "notice.choose_server_to_edit_dir" => "Choose a server before entering its installation directory.",
+        "notice.install_dir_empty" => "Installation directory cannot be empty.",
+        "notice.install_dir_saved" => "Installation directory saved: {path}",
+        "notice.picker_failed" => "Could not open the picker. Paste the full path instead.",
+        "notice.no_server_selected" => "No server is selected.",
+        "notice.not_installed_at" => "This server is not installed at {path}.",
+        "notice.open_failed_copied" => "Could not open: {error}. The path was copied to the clipboard: {path}",
+        "notice.open_failed" => "Could not open: {error}. Path: {path}",
+        "notice.log_opened" => "Opened log: {path}",
+        "notice.log_dir_opened" => "Opened log directory: {path}",
+        "notice.credentials_not_saved" => "(saved credentials were not written: {detail})",
+        "notice.queue_quarantined" => "The task queue file was corrupt. It was moved to {path} and a new empty queue was created.",
+        "notice.stall_warning" => "No effective progress for 10 minutes. The connection may be interrupted; keep waiting or stop the task.",
+        "notice.steam_client_running" => "Steam is running. SteamCMD may sign this account out; keep waiting or stop the task if that is not intended.",
         "notice.settings_warning" => "{message}",
         "notice.latest_release" => "Latest release: {version}",
         "notice.update_ready" => "Update {version} is verified at {path}. It will be applied after exit.",
@@ -483,6 +524,13 @@ fn builtin(language: Language, key: &str) -> Option<&'static str> {
         "notice.window_hidden" => "Window hidden. Use the tray icon to restore it.",
         "notice.window_minimized" => "Window minimized. Launching the app again restores this instance.",
         "error.invalid_install_dir" => "Enter a non-empty installation directory.",
+        "error.install_dir_must_be_absolute" => "Installation directory must be an absolute path: {path}.",
+        "error.builtin_catalog_cannot_delete" => "App {id} is a built-in catalog entry and cannot be deleted.",
+        "error.account_retry_requires_new_task" => "Account tasks cannot be retried safely because Steam Guard and one-time credentials are not stored. Create a new task and enter the credentials again.",
+        "error.command_worker_failed" => "Command worker panicked; restart the application.",
+        "dialog.pick_install_dir" => "Choose server installation directory",
+        "dialog.pick_servers_root" => "Choose default server directory",
+        "dialog.pick_steamcmd" => "Choose steamcmd.exe",
         "first_run.welcome" => "Welcome",
         "first_run.welcome_body" => "Download, update and verify dedicated-server files with SteamCMD. This app never starts a server.",
         "first_run.source" => "Choose a SteamCMD source",
@@ -628,7 +676,7 @@ fn chinese(key: &str) -> Option<&'static str> {
         "task.logs" => "任务日志",
         "task.empty_tasks" => "队列里还没有任务。在「下载服务端」选好服务端后点「开始下载」。",
         "task.recovery_required" => "需要恢复处理",
-        "task.recovery_hint_ready" => "排队中或已结束的任务可删除；失败、已停止或中断的任务可重试。",
+        "task.recovery_hint_ready" => "排队中或已结束的任务可删除；失败、已停止或中断的匿名任务可重试。账号任务需要重新创建。",
         "task.recovery_hint_pending" => "{count} 个未完成的安装需要处理：在任务行点「处理…」决定怎么收尾。",
         "recovery.title" => "上次更新没做完",
         "recovery.body" => "更新在切换目录时中断，磁盘上还留着没写完的文件。请选择怎么收尾，程序不会替你决定。",
@@ -651,6 +699,8 @@ fn chinese(key: &str) -> Option<&'static str> {
         "recovery.done_discard" => "暂存文件已清理，任务记录已保留，可重试或删除。",
         "recovery.retry_blocked" => "请先在「处理…」里选择怎么收尾，再重试这个任务。",
         "recovery.not_needed" => "这个任务不需要恢复处理。",
+        "recovery.start_blocked" => "该目录仍有未完成的安装恢复记录，请先点「处理…」收尾后再新建任务。",
+        "recovery.retry_blocked_detail" => "目录 {path} 仍有未完成的安装恢复记录，请先点「处理…」收尾后再重试。",
         "task.auto_retry_once" => "自动重试一次",
         "version.unknown" => "版本未知",
         "version.latest" => "最新 build {build}",
@@ -712,12 +762,19 @@ fn chinese(key: &str) -> Option<&'static str> {
         "settings.channel.stable" => "稳定版",
         "settings.channel.preview" => "预览版",
         "settings.save_username" => "保存用户名",
-        "settings.minimize_tray" => "下载期间最小化到任务栏",
         "settings.about" => "关于",
         "settings.diagnostics" => "导出诊断信息",
         "settings.manual_path" => "SteamCMD 可执行文件",
         "settings.saved" => "设置已保存",
         "settings.save_failed" => "设置保存失败：{detail}",
+        "settings.read_only" => "设置文件来自更新版本的结构；本次会话已保留原文件并禁用设置写入。",
+        "settings.recovered_warning" => "设置文件已损坏并恢复为默认值，原文件已保留在 {path}。",
+        "settings.warning_title" => "设置未能正常加载",
+        "settings.error.manual_path_required" => "选择手动模式时需要填写 steamcmd.exe 的完整路径。",
+        "settings.error.manual_path_absolute" => "SteamCMD 路径必须是绝对路径：{path}",
+        "settings.error.manual_path_missing" => "SteamCMD 路径不存在或不是文件：{path}",
+        "settings.error.root_absolute" => "服务端根目录必须是绝对路径：{path}",
+        "settings.error.proxy_invalid" => "代理地址无效：{detail}",
         "settings.language_changed" => "语言已切换",
         "settings.credentials_cleared" => "已清除保存的凭据",
         "settings.password_clear_hint" => "密码留空可保留已保存密码；点击“清除保存的凭据”可删除。",
@@ -733,6 +790,17 @@ fn chinese(key: &str) -> Option<&'static str> {
         "update.wait_task" => "等待当前任务",
         "update.stop_all" => "停止全部并更新",
         "update.cancel" => "取消",
+        "steam.conflict_title" => "Steam 客户端正在运行",
+        "steam.conflict_body" => "SteamCMD 登录同一账号时可能把桌面 Steam 客户端踢下线。确认可以接受时再继续。",
+        "steam.conflict_continue" => "仍然继续",
+        "steam.conflict_cancel" => "取消任务",
+        "update.result.completed_title" => "更新已完成",
+        "update.result.completed_body" => "程序已更新到 {version}。",
+        "update.result.rolled_back_title" => "更新已回滚",
+        "update.result.rolled_back_body" => "新版本未通过启动健康检查，已恢复为原版本 {version}。原因：{reason}",
+        "update.result.failed_title" => "更新失败",
+        "update.result.failed_body" => "更新未完成。原因：{reason}",
+        "update.result.unknown_reason" => "未记录具体原因",
         "action.show_previous_logs" => "显示历史日志",
         "action.hide_logs" => "隐藏历史日志",
         "task.no_logs" => "（暂无日志）",
@@ -746,6 +814,27 @@ fn chinese(key: &str) -> Option<&'static str> {
         "notice.task_removed" => "已删除任务记录：{name}",
         "notice.pending_recoveries" => "发现 {count} 个未完成的安装。请在任务页点「处理…」决定怎么收尾。",
         "notice.queue_paused" => "队列已暂停",
+        "notice.catalog_cache_cleared" => "已清理 {count} 条元数据缓存。",
+        "notice.versions_updated" => "已更新 {count} 个服务端的版本信息。",
+        "notice.versions_partial" => "已更新 {fetched} 个服务端，{failed} 个暂时取不到。",
+        "notice.versions_unavailable" => "版本信息暂时取不到，已保留上次结果。",
+        "notice.versions_not_saved" => "版本信息已更新到内存，但写入失败：{detail}",
+        "notice.favorite_save_failed" => "收藏保存失败：{detail}",
+        "notice.choose_server_first" => "先在上方选择一个服务端，再选择安装目录。",
+        "notice.choose_server_to_edit_dir" => "先选择一个服务端，再填写安装目录。",
+        "notice.install_dir_empty" => "安装目录不能为空。",
+        "notice.install_dir_saved" => "安装目录已保存：{path}",
+        "notice.picker_failed" => "无法打开目录选择窗口，请直接粘贴完整路径。",
+        "notice.no_server_selected" => "尚未选择服务端。",
+        "notice.not_installed_at" => "该服务端还没有安装到 {path}。",
+        "notice.open_failed_copied" => "打开失败：{error}｜路径已复制到剪贴板：{path}",
+        "notice.open_failed" => "打开失败：{error}｜路径：{path}",
+        "notice.log_opened" => "已打开日志：{path}",
+        "notice.log_dir_opened" => "已打开日志目录：{path}",
+        "notice.credentials_not_saved" => "（凭据未写入：{detail}）",
+        "notice.queue_quarantined" => "任务队列文件已损坏，已隔离到 {path} 并新建空队列。",
+        "notice.stall_warning" => "已连续 10 分钟没有有效进展，连接可能中断；可以继续等待，或停止当前任务。",
+        "notice.steam_client_running" => "检测到 Steam 客户端正在运行；同一账号可能被 SteamCMD 踢下线，如不想继续可停止当前任务。",
         "notice.settings_warning" => "{message}",
         "notice.latest_release" => "最新发布版本：{version}",
         "notice.update_ready" => "更新 {version} 已校验：{path}。退出后将自动替换。",
@@ -754,6 +843,13 @@ fn chinese(key: &str) -> Option<&'static str> {
         "notice.window_hidden" => "窗口已隐藏，可通过托盘图标恢复。",
         "notice.window_minimized" => "窗口已最小化；再次启动程序会恢复当前实例。",
         "error.invalid_install_dir" => "请输入非空的安装目录。",
+        "error.install_dir_must_be_absolute" => "安装目录必须是绝对路径：{path}",
+        "error.builtin_catalog_cannot_delete" => "App {id} 是内置精选条目，不能删除。",
+        "error.account_retry_requires_new_task" => "账号任务不会保存 Steam Guard 或一次性凭据，重试时无法重新提供。请新建任务并重新输入凭据。",
+        "error.command_worker_failed" => "命令处理失败，请重启应用。",
+        "dialog.pick_install_dir" => "选择服务端安装目录",
+        "dialog.pick_servers_root" => "选择服务端根目录",
+        "dialog.pick_steamcmd" => "选择 steamcmd.exe",
         "first_run.welcome" => "欢迎使用",
         "first_run.welcome_body" => "用 SteamCMD 下载、更新和校验服务端文件。程序不启动服务端。",
         "first_run.source" => "选择 SteamCMD 来源",
@@ -806,6 +902,8 @@ fn chinese(key: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regex::Regex;
+    use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -1058,5 +1156,35 @@ mod tests {
         i18n.load_external_dir(&temp.0.join("absent")).unwrap();
         assert!(i18n.warnings().is_empty());
         assert!(i18n.external_source().is_none());
+    }
+
+    #[test]
+    fn app_keys_exist_in_both_builtin_languages() {
+        let source = include_str!("app.rs");
+        let production = source
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("production app source");
+        let code = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pattern = Regex::new(
+            r#"(?:\.i18n\s*\.t|\bi18n\s*\.t|\.i18n\s*\.format|\bi18n\s*\.format|\btext)\(\s*"([^"]+)""#,
+        )
+        .unwrap();
+        let keys = pattern
+            .captures_iter(&code)
+            .map(|capture| capture[1].to_owned())
+            .collect::<BTreeSet<_>>();
+        assert!(!keys.is_empty());
+        for key in keys {
+            assert!(
+                builtin(Language::EnUs, &key).is_some(),
+                "missing English key: {key}"
+            );
+            assert!(chinese(&key).is_some(), "missing Chinese key: {key}");
+        }
     }
 }

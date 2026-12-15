@@ -186,7 +186,13 @@ impl SteamcmdManager {
         let temp_extract = directory.join(format!(".steamcmd-extract-{}", uuid::Uuid::new_v4()));
         let result = async {
             let mut builder =
-                Client::builder().user_agent(concat!("Steamserver-Downloader/", env!("CARGO_PKG_VERSION")));
+                Client::builder()
+                    .user_agent(concat!(
+                        "Steamserver-Downloader/",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .connect_timeout(Duration::from_secs(15))
+                    .read_timeout(Duration::from_secs(60));
             if let Some(proxy_url) = &self.proxy_url {
                 builder = builder.proxy(
                     reqwest::Proxy::all(proxy_url)
@@ -197,6 +203,7 @@ impl SteamcmdManager {
                 .build()
                 .context("failed to create HTTP client")?
                 .get(STEAMCMD_DOWNLOAD_URL)
+                .timeout(Duration::from_secs(10 * 60))
                 .send()
                 .await
                 .context("failed to download official SteamCMD ZIP")?

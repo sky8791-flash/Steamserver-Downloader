@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const LINES: u32 = 10_000;
-const LINE_PERIOD: Duration = Duration::from_millis(2);
+const DEFAULT_LINES: u32 = 10_000;
+const DEFAULT_LINE_PERIOD: Duration = Duration::from_millis(2);
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -38,19 +38,28 @@ fn main() {
     let install_dir = install_dir.expect("missing force_install_dir");
     let app_id = app_id.expect("missing app_update");
 
+    let lines = std::env::var("FAKE_STEAMCMD_LINES")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_LINES);
+    let line_period = std::env::var("FAKE_STEAMCMD_LINE_PERIOD_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_LINE_PERIOD);
     let stdout = std::io::stdout();
     let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
     let start = Instant::now();
-    for i in 1..=LINES {
+    for i in 1..=lines {
         writeln!(
             out,
-            "[stub] line {i:05}/{LINES} streaming output for the UI log pipeline"
+            "[stub] line {i:05}/{lines} streaming output for the UI log pipeline"
         )
         .expect("write stdout");
         if i % 25 == 0 {
             out.flush().expect("flush stdout");
         }
-        let next = start + LINE_PERIOD * i;
+        let next = start + line_period * i;
         let now = Instant::now();
         if next > now {
             let remaining = next - now;

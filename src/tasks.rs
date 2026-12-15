@@ -55,6 +55,7 @@ impl TaskStatus {
         matches!(
             (self, next),
             (Queued, Preparing)
+                | (Queued, Failed)
                 | (Preparing, Downloading)
                 | (Downloading, Verifying | Finalizing)
                 | (Verifying, Finalizing)
@@ -311,7 +312,10 @@ impl Task {
             self.finished_at = Some(now);
             self.progress.phase = match next {
                 TaskStatus::Completed => "completed".into(),
-                _ => "stopped".into(),
+                TaskStatus::Failed => "failed".into(),
+                TaskStatus::Stopped => "stopped".into(),
+                TaskStatus::Interrupted => "interrupted".into(),
+                _ => unreachable!("terminal status expected"),
             };
             if next == TaskStatus::Interrupted {
                 self.recovery_required = true;
@@ -394,15 +398,17 @@ fn validate_task_path(path: &Path) -> Result<(), TaskValidationError> {
                 has_normal_component = true;
                 let part = part.to_string_lossy();
                 let trimmed = part.trim_end_matches([' ', '.']);
+                let device = trimmed.split('.').next().unwrap_or("");
                 if trimmed.is_empty()
-                    || trimmed.eq_ignore_ascii_case("con")
-                    || trimmed.eq_ignore_ascii_case("prn")
-                    || trimmed.eq_ignore_ascii_case("aux")
-                    || trimmed.eq_ignore_ascii_case("nul")
+                    || part.contains(':')
+                    || device.eq_ignore_ascii_case("con")
+                    || device.eq_ignore_ascii_case("prn")
+                    || device.eq_ignore_ascii_case("aux")
+                    || device.eq_ignore_ascii_case("nul")
                     || ["COM", "LPT"].iter().any(|prefix| {
-                        trimmed.len() == 4
-                            && trimmed[..3].eq_ignore_ascii_case(prefix)
-                            && trimmed.as_bytes()[3].is_ascii_digit()
+                        device.len() == 4
+                            && device[..3].eq_ignore_ascii_case(prefix)
+                            && device.as_bytes()[3].is_ascii_digit()
                     })
                     || part.contains(['*', '?', '"', '<', '>', '|'])
                 {
@@ -418,7 +424,15 @@ fn validate_task_path(path: &Path) -> Result<(), TaskValidationError> {
 }
 
 fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
+    let left = normalized_path_components(left);
+    let right = normalized_path_components(right);
+    left.starts_with(&right) || right.starts_with(&left)
+}
+
+fn normalized_path_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +488,7 @@ impl QueueSnapshot {
 pub struct TaskQueue {
     snapshot: QueueSnapshot,
     path: Option<PathBuf>,
+    last_progress_persist: BTreeMap<String, u64>,
 }
 
 impl Default for TaskQueue {
@@ -493,6 +508,7 @@ impl TaskQueue {
                 interrupted_ids: Vec::new(),
             },
             path: None,
+            last_progress_persist: BTreeMap::new(),
         }
     }
 
@@ -531,6 +547,7 @@ impl TaskQueue {
         Ok(Self {
             snapshot,
             path: Some(path.to_path_buf()),
+            last_progress_persist: BTreeMap::new(),
         })
     }
 
@@ -796,7 +813,7 @@ impl TaskQueue {
         &mut self,
         id: &str,
         progress: TaskProgress,
-        _now: u64,
+        now: u64,
     ) -> Result<(), QueueError> {
         let index = self
             .snapshot
@@ -813,16 +830,19 @@ impl TaskQueue {
             (None, Some(_)) | (Some(_), None) => true,
             (None, None) => false,
         };
-        let bytes_changed = previous.downloaded_bytes != progress.downloaded_bytes
-            || previous.total_bytes != progress.total_bytes
-            || previous.speed_bytes_per_second != progress.speed_bytes_per_second;
-        if !percent_changed && !bytes_changed {
+        let time_due = self
+            .last_progress_persist
+            .get(id)
+            .is_none_or(|last| now.saturating_sub(*last) >= 1);
+        if !percent_changed && !time_due {
             self.snapshot.tasks[index].progress = progress;
             return Ok(());
         }
         let before = self.snapshot.clone();
         self.snapshot.tasks[index].progress = progress;
-        self.persist_or_rollback(|this| this.snapshot = before)
+        self.persist_or_rollback(|this| this.snapshot = before)?;
+        self.last_progress_persist.insert(id.to_owned(), now);
+        Ok(())
     }
 
     pub fn interrupted_ids(&self) -> &[String] {
@@ -1019,6 +1039,7 @@ mod tests {
         assert!(status.is_terminal());
         assert!(Completed.transition(Downloading).is_err());
         assert!(Queued.transition(Completed).is_err());
+        assert!(Queued.can_transition_to(Failed));
         assert!(Completed.transition(Completed).is_ok());
     }
 
@@ -1384,6 +1405,28 @@ mod tests {
             overlap.validate(),
             Err(TaskValidationError::InvalidStagingPath)
         );
+        let mut cover = task("cover", 740);
+        cover.install_dir = PathBuf::from(r"D:\Servers\740");
+        cover.staging_dir = PathBuf::from(r"d:\servers");
+        assert_eq!(
+            cover.validate(),
+            Err(TaskValidationError::InvalidStagingPath)
+        );
+        for path in [
+            r"D:\CON.txt",
+            r"D:\NUL.archive",
+            r"D:\safe",
+            r"D:\file:stream",
+        ] {
+            let mut reserved = task("reserved", 740);
+            reserved.install_dir = PathBuf::from(path);
+            let result = reserved.validate();
+            if path == r"D:\safe" {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result, Err(TaskValidationError::InvalidPath));
+            }
+        }
         let explicit = Task::with_staging_root(
             "explicit",
             740,
@@ -1435,26 +1478,43 @@ mod tests {
         let mut queue = queue(&path);
         queue.enqueue(task("a", 1)).unwrap();
         queue.start_next(20).unwrap();
-        let sample = |percent: f32| TaskProgress {
+        let sample = |percent: f32, downloaded_bytes: u64| TaskProgress {
             percent: Some(percent),
             phase: "downloading".into(),
-            downloaded_bytes: Some(1_000),
+            downloaded_bytes: Some(downloaded_bytes),
             total_bytes: Some(10_000),
             speed_bytes_per_second: Some(500),
             ..TaskProgress::default()
         };
-        queue.update_progress("a", sample(10.0), 21).unwrap();
+        queue.update_progress("a", sample(10.0, 1_000), 21).unwrap();
         let persisted = fs::read_to_string(&path).unwrap();
 
-        // Same bytes and a movement below the step: memory advances, disk does not.
-        queue.update_progress("a", sample(10.1), 22).unwrap();
-        assert_eq!(queue.snapshot().find("a").unwrap().progress, sample(10.1));
+        // Real SteamCMD lines change bytes every time. Within the same second,
+        // sub-step movement stays in memory instead of fsyncing tasks.json.
+        queue.update_progress("a", sample(10.1, 2_000), 21).unwrap();
+        assert_eq!(
+            queue.snapshot().find("a").unwrap().progress,
+            sample(10.1, 2_000)
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), persisted);
 
-        // A visible step still reaches disk, so a crash keeps a recent percentage.
-        queue.update_progress("a", sample(11.0), 23).unwrap();
-        assert_ne!(fs::read_to_string(&path).unwrap(), persisted);
-        assert_eq!(queue.snapshot().find("a").unwrap().progress, sample(11.0));
+        // One second later the latest in-memory bytes reach disk even when the
+        // percentage moved by less than the 0.5-point step.
+        queue.update_progress("a", sample(10.2, 3_000), 22).unwrap();
+        let after_second = fs::read_to_string(&path).unwrap();
+        assert_ne!(after_second, persisted);
+        assert_eq!(
+            queue.snapshot().find("a").unwrap().progress,
+            sample(10.2, 3_000)
+        );
+
+        // A visible percentage step is persisted immediately.
+        queue.update_progress("a", sample(11.0, 4_000), 22).unwrap();
+        assert_ne!(fs::read_to_string(&path).unwrap(), after_second);
+        assert_eq!(
+            queue.snapshot().find("a").unwrap().progress,
+            sample(11.0, 4_000)
+        );
     }
 
     #[test]

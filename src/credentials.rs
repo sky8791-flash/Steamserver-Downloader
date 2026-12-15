@@ -4,8 +4,8 @@
 //! encrypted for the current Windows user; Steam Guard codes are intentionally not
 //! part of this module.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -193,62 +193,19 @@ fn validate_plaintext(
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), CredentialError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // A credential store is always a regular file. `fs::rename` would happily
-    // move a directory (or a symlink) at the destination aside on Windows and
-    // then publish the new file, silently destroying the occupant and reporting
-    // success. Refuse before any filesystem mutation instead: the caller gets an
-    // explicit I/O error and the destination keeps whatever it holds.
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(CredentialError::Io(io::Error::other(format!(
-                "refusing to replace a non-file credential destination: {}",
-                path.display()
-            ))));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let nonce = uuid::Uuid::new_v4();
-    let temporary = path.with_extension(format!("{}.tmp", nonce));
-    let backup = path.with_extension(format!("{}.old", nonce));
-    let result = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    crate::fsutil::replace_existing_with(path, bytes, |temporary| {
         #[cfg(windows)]
-        if let Err(error) = restrict_current_user_acl(&temporary) {
+        if let Err(error) = restrict_current_user_acl(temporary) {
             // DPAPI already binds the payload to the current user; a restrictive
             // DACL is defence in depth, so a policy that forbids changing it must
             // not make credential saving impossible.
             tracing::warn!(path = %temporary.display(), %error, "could not restrict credential ACL");
         }
-        drop(file);
-        match fs::rename(path, &backup) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        if let Err(error) = fs::rename(&temporary, path) {
-            let _ = fs::rename(&backup, path);
-            return Err(error);
-        }
-        let _ = fs::remove_file(&backup);
+        #[cfg(not(windows))]
+        let _ = temporary;
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-        if !backup.exists() || path.exists() {
-            let _ = fs::remove_file(&backup);
-        }
-    }
-    result.map_err(Into::into)
+    })
+    .map_err(Into::into)
 }
 
 /// Heap buffer whose bytes are overwritten before release, so plaintext

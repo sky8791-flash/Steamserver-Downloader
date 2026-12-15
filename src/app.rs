@@ -4,7 +4,7 @@
 //! window. A command worker owns the queue; Tokio workers perform blocking-free
 //! SteamCMD/installer work and report structured events back to the UI thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -22,12 +22,11 @@ use crate::config::{
 use crate::credentials::{CredentialSaveMode, CredentialStore, Credentials};
 use crate::diagnostics::{self, DiagnosticsOptions};
 use crate::i18n::{I18n, Language};
-use crate::installer::{InstallPhase, InstallRequest, RecoveryAction, RecoveryState};
+use crate::installer::{InstallPhase, RecoveryAction, RecoveryState};
 use crate::logging::{cleanup_old_logs, redact, TaskLogWriter, TASK_LOG_RETENTION};
-use crate::process::ProcessEvent;
 use crate::shell;
 use crate::steamapi::AppInfo;
-use crate::steamcmd::{EventForwarder, SteamcmdManager};
+use crate::steamcmd::SteamcmdManager;
 use crate::tasks::{now_seconds, Task, TaskKind, TaskOptions, TaskProgress, TaskQueue, TaskStatus};
 use crate::tray::{TrayEvent, TrayLabels, TrayRuntime};
 use crate::updater::{GitHubClient, REPOSITORY};
@@ -35,8 +34,14 @@ use crate::{APP_NAME, VERSION};
 
 slint::include_modules!();
 
+#[path = "app_worker.rs"]
+mod worker;
+
+use worker::{run_one, PendingSecrets, WorkerJob};
+
 const UI_LOG_LINES: usize = 500;
 
+#[derive(Clone)]
 enum Command {
     Start {
         id: String,
@@ -50,6 +55,8 @@ enum Command {
         guard_code: String,
     },
     Stop,
+    ConfirmSteamConflict,
+    CancelSteamConflict,
     /// Pause the queue and install the staged update after the active task ends.
     /// `stop` additionally asks that task to exit immediately.
     PrepareUpdate {
@@ -135,13 +142,9 @@ enum BackendEvent {
     /// The download-and-verify pass ended, successfully or not, so the button
     /// accepts a new request again.
     UpdateCheckSettled,
-}
-
-#[derive(Clone, Default)]
-struct PendingSecrets {
-    password: String,
-    beta_password: String,
-    guard_code: String,
+    /// An account task is waiting for the operator to acknowledge that the
+    /// desktop Steam client may be signed out by SteamCMD.
+    SteamConflict,
 }
 
 #[derive(Clone)]
@@ -166,6 +169,17 @@ struct AppState {
     revision: u64,
     /// A quarantined queue file that was moved aside at startup, reported once.
     queue_quarantine: Option<PathBuf>,
+    /// Startup warning from settings loading (corrupt file or future schema).
+    settings_warning: Option<String>,
+    /// Quarantined settings file path, when corrupt settings were reset.
+    settings_recovery_path: Option<PathBuf>,
+    /// A future settings schema is kept untouched; the session must not save over it.
+    settings_read_only: bool,
+    /// Used only while re-dispatching a Start command after the Steam warning.
+    steam_confirmation_pending: bool,
+    pending_steam_start: Option<Command>,
+    /// Active task id + last progress timestamp for the 10-minute stall notice.
+    stall_warning: Option<(String, u64)>,
     /// Unfinished install journals found on disk, keyed by target directory.
     pending_recoveries: Vec<RecoveryState>,
     staged_update: Option<PathBuf>,
@@ -180,32 +194,79 @@ struct AppState {
 /// evidence of work the installer already finished; it must not keep a task in
 /// the recovery state after the queue has been resolved. Keeping it while the
 /// queue still has the gate set preserves a retry path for a failed queue write.
-fn load_pending_recoveries(root: &Path, queue: &TaskQueue) -> Vec<RecoveryState> {
-    let mut states = crate::installer::read_recovery_markers(root).unwrap_or_else(|error| {
-        tracing::warn!(%error, "failed to read recovery journals");
-        Vec::new()
-    });
-    states.retain(|state| {
-        if state.phase != InstallPhase::Completed {
-            return true;
+fn staging_root_for_target(target_dir: &Path, fallback: &Path) -> PathBuf {
+    target_dir
+        .parent()
+        .map(|parent| parent.join(".staging"))
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+fn recovery_roots_for(paths: &DataPaths, settings: &Settings, queue: &TaskQueue) -> Vec<PathBuf> {
+    let mut roots = BTreeSet::new();
+    roots.insert(paths.staging_dir());
+    if let Some(root) = settings.servers_root.as_ref() {
+        roots.insert(root.join(".staging"));
+    }
+    for directory in settings.install_overrides.values() {
+        if let Some(parent) = directory.parent() {
+            roots.insert(parent.join(".staging"));
         }
-        let still_gated = queue.tasks().iter().any(|task| {
-            task.recovery_required && task.install_dir == state.target_dir
+    }
+    for task in queue.tasks() {
+        if let Some(parent) = task.install_dir.parent() {
+            roots.insert(parent.join(".staging"));
+        }
+    }
+    roots.into_iter().collect()
+}
+
+/// Load journals that still need an operator decision. A terminal journal is
+/// evidence of work the installer already finished; it must not keep a task in
+/// the recovery state after the queue has been resolved. Keeping it while the
+/// queue still has the gate set preserves a retry path for a failed queue write.
+fn load_pending_recoveries(
+    paths: &DataPaths,
+    settings: &Settings,
+    queue: &TaskQueue,
+) -> Vec<RecoveryState> {
+    let mut states = Vec::new();
+    let mut seen = BTreeSet::new();
+    for staging_root in recovery_roots_for(paths, settings, queue) {
+        let recovery_root = staging_root.join(".recovery");
+        let markers = crate::installer::read_recovery_markers(&recovery_root).unwrap_or_else(|error| {
+            tracing::warn!(%error, path = %recovery_root.display(), "failed to read recovery journals");
+            Vec::new()
         });
-        if !still_gated {
-            match crate::installer::recovery_marker_path(root, &state.session_id) {
-                Ok(path) => {
-                    if let Err(error) = std::fs::remove_file(&path) {
-                        if error.kind() != std::io::ErrorKind::NotFound {
-                            tracing::warn!(%error, path = %path.display(), "failed to retire a stale recovery journal");
+        for state in markers {
+            if !seen.insert(state.session_id.clone()) {
+                continue;
+            }
+            if state.phase == InstallPhase::Completed {
+                let still_gated = queue
+                    .tasks()
+                    .iter()
+                    .any(|task| task.recovery_required && task.install_dir == state.target_dir);
+                if !still_gated {
+                    match crate::installer::recovery_marker_path(&recovery_root, &state.session_id)
+                    {
+                        Ok(path) => {
+                            if let Err(error) = std::fs::remove_file(&path) {
+                                if error.kind() != std::io::ErrorKind::NotFound {
+                                    tracing::warn!(%error, path = %path.display(), "failed to retire a stale recovery journal");
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "invalid session in a recovery journal")
                         }
                     }
+                    continue;
                 }
-                Err(error) => tracing::warn!(%error, "invalid session in a recovery journal"),
             }
+            states.push(state);
         }
-        still_gated
-    });
+    }
+    states.sort_by_key(|state| state.updated_at);
     states
 }
 
@@ -223,11 +284,19 @@ impl AppState {
         let _ = i18n.load_external_dir(&paths.locales_dir());
         // An interrupted switch is only recoverable through its journal, so the
         // startup scan must happen before any task is offered for retry.
-        let pending_recoveries =
-            load_pending_recoveries(&paths.staging_dir().join(".recovery"), &queue);
+        let pending_recoveries = load_pending_recoveries(&paths, &loaded.settings, &queue);
+        let settings_warning = loaded.warning.clone();
+        let settings_recovery_path = loaded.recovery_path.clone();
+        let settings_read_only = loaded.read_only;
+        let mut settings = loaded.settings;
+        if settings_read_only {
+            // Do not trap the operator in the first-run overlay for a settings
+            // file this build deliberately refuses to modify.
+            settings.setup_complete = true;
+        }
         Ok(Self {
             paths,
-            settings: loaded.settings,
+            settings,
             i18n,
             catalog,
             queue,
@@ -237,6 +306,12 @@ impl AppState {
             stop: Arc::new(AtomicBool::new(false)),
             revision: 0,
             queue_quarantine: quarantine,
+            settings_warning,
+            settings_recovery_path,
+            settings_read_only,
+            steam_confirmation_pending: false,
+            pending_steam_start: None,
+            stall_warning: None,
             pending_recoveries,
             staged_update: None,
             pending_update_after_tasks: false,
@@ -247,20 +322,45 @@ impl AppState {
     /// A task whose target still has an unfinished journal must not be retried
     /// blindly: the journal, not the queue, knows whether `.previous` is parked.
     fn recovery_for(&self, install_dir: &std::path::Path) -> Option<&RecoveryState> {
+        let expected = path_key(install_dir);
         self.pending_recoveries
             .iter()
-            .find(|state| state.target_dir == install_dir)
+            .find(|state| path_key(&state.target_dir) == expected)
     }
 
     fn recovery_for_task(&self, task: &Task) -> Option<&RecoveryState> {
+        let target = path_key(&task.install_dir);
         self.pending_recoveries.iter().find(|state| {
-            state.target_dir == task.install_dir
+            path_key(&state.target_dir) == target
                 && (state.app_id == task.app_id || task.recovery_required)
         })
     }
 
+    fn reload_pending_recoveries(&mut self) {
+        self.pending_recoveries = load_pending_recoveries(&self.paths, &self.settings, &self.queue);
+    }
+
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn persist_settings(&self) -> Result<bool> {
+        if self.settings_read_only {
+            return Ok(false);
+        }
+        save_settings(&self.paths.settings_file(), &self.settings)
+            .context("failed to persist settings")?;
+        Ok(true)
+    }
+
+    fn commit_settings(&mut self, candidate: Settings) -> Result<()> {
+        if self.settings_read_only {
+            bail!(self.i18n.t("settings.read_only").to_string());
+        }
+        save_settings(&self.paths.settings_file(), &candidate)
+            .context("failed to persist settings")?;
+        self.settings = candidate;
+        Ok(())
     }
 
     fn selection_for(&self, entry: &CatalogEntry) -> Selection {
@@ -311,8 +411,15 @@ impl AppState {
                 guard_code,
             } => {
                 let mut options = *options;
+                let steam_confirmed = std::mem::take(&mut self.steam_confirmation_pending);
                 if app_id == 0 {
                     bail!("App ID must be greater than zero");
+                }
+                if self.recovery_for(&install_dir).is_some() {
+                    bail!(self.i18n.t("recovery.start_blocked").to_string());
+                }
+                if self.queue.has_unfinished_app(app_id) {
+                    bail!(self.i18n.t("error.duplicate_task").to_string());
                 }
                 if !options.anonymous {
                     let entered = options.username.as_deref().unwrap_or("").trim();
@@ -332,11 +439,28 @@ impl AppState {
                         bail!("account login requires a password for this task or matching saved credentials");
                     }
                     options.username = Some(username);
+                    if !steam_confirmed && crate::process::is_process_running("steam.exe") {
+                        self.pending_steam_start = Some(Command::Start {
+                            id,
+                            app_id,
+                            name,
+                            install_dir,
+                            kind,
+                            options: Box::new(options),
+                            password,
+                            beta_password,
+                            guard_code,
+                        });
+                        let _ = tx.send(BackendEvent::SteamConflict);
+                        return Ok(());
+                    }
                 }
                 let mut queued =
                     Task::new(id.clone(), app_id, name, kind, install_dir, now_seconds());
                 queued.options = options;
-                queued.staging_dir = self.paths.staging_dir().join(format!("{app_id}-{id}"));
+                queued.staging_dir =
+                    staging_root_for_target(&queued.install_dir, &self.paths.staging_dir())
+                        .join(format!("{app_id}-{id}"));
                 queued.log_path = self.paths.logs_dir().join(format!("{id}.log"));
                 self.queue
                     .enqueue(queued)
@@ -351,6 +475,16 @@ impl AppState {
                 );
                 self.touch();
                 self.launch_next(tx)?;
+            }
+            Command::ConfirmSteamConflict => {
+                if let Some(command) = self.pending_steam_start.take() {
+                    self.steam_confirmation_pending = true;
+                    self.start(command, tx)?;
+                }
+            }
+            Command::CancelSteamConflict => {
+                self.pending_steam_start = None;
+                self.steam_confirmation_pending = false;
             }
             Command::Stop => self.stop.store(true, Ordering::Release),
             Command::PrepareUpdate { stop } => {
@@ -388,10 +522,16 @@ impl AppState {
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("task {id} was not found"))?;
                 if self.recovery_for(&task.install_dir).is_some() {
-                    bail!(
-                        "任务目录仍有未完成的安装恢复记录，请先处理恢复再重试：{}",
-                        task.install_dir.display()
-                    );
+                    bail!(self.i18n.format(
+                        "recovery.retry_blocked_detail",
+                        &[("path", &task.install_dir.display().to_string())],
+                    ));
+                }
+                if !task.options.anonymous {
+                    bail!(self
+                        .i18n
+                        .t("error.account_retry_requires_new_task")
+                        .to_string());
                 }
                 self.queue
                     .retry_terminal(&id)
@@ -413,7 +553,7 @@ impl AppState {
                         task.install_dir.display()
                     )
                 })?;
-                let root = self.paths.staging_dir().join(".recovery");
+                let root = crate::installer::recovery_root_for_target(&recovery.target_dir)?;
                 let summary = crate::installer::recover(&root, &recovery.session_id, action)
                     .context("failed to apply the installation recovery action")?;
                 let marker = summary
@@ -452,12 +592,11 @@ impl AppState {
                     .map(|logs| logs.join(format!("script-{}", task.id)));
                 if let Some(script_dir) = script_dir.filter(|path| path.is_dir()) {
                     if let Err(error) = std::fs::remove_dir_all(&script_dir) {
-                        return Err(error).with_context(|| {
-                            format!(
-                                "failed to remove temporary task directory {}",
-                                script_dir.display()
-                            )
-                        });
+                        tracing::warn!(
+                            %error,
+                            path = %script_dir.display(),
+                            "failed to remove temporary task directory after recovery"
+                        );
                     }
                 }
                 self.pending_recoveries
@@ -569,7 +708,10 @@ impl AppState {
                 self.catalog = candidate;
                 self.touch();
                 let _ = tx.send(BackendEvent::Notice {
-                    message: format!("已清理 {cleared} 条元数据缓存"),
+                    message: self.i18n.format(
+                        "notice.catalog_cache_cleared",
+                        &[("count", &cleared.to_string())],
+                    ),
                     error: false,
                 });
             }
@@ -745,8 +887,7 @@ impl AppState {
                 });
             }
             Command::PersistSettings => {
-                save_settings(&self.paths.settings_file(), &self.settings)
-                    .context("failed to persist settings")?;
+                self.persist_settings()?;
             }
             Command::Quit => {}
         }
@@ -770,6 +911,18 @@ impl AppState {
         if self.queue.queue_paused() || self.queue.active_task().is_some() {
             return Ok(());
         }
+        if let Some(task) = self.queue.next_queued() {
+            if self.recovery_for(&task.install_dir).is_some() {
+                let id = task.id.clone();
+                self.queue.fail(
+                    &id,
+                    self.i18n.t("recovery.start_blocked").to_string(),
+                    now_seconds(),
+                )?;
+                self.touch();
+                return self.launch_next(tx);
+            }
+        }
         // Resolve the manager before claiming a task: a configuration error must
         // not leave a task parked in Preparing with no worker behind it.
         let manager = match self.manager() {
@@ -787,6 +940,10 @@ impl AppState {
         let Some(task) = self.queue.start_next(now_seconds())? else {
             return Ok(());
         };
+        let estimated_bytes = self
+            .catalog
+            .download_size(task.app_id)
+            .and_then(|(windows, shared)| windows.or(shared));
         let secrets = self.pending_secrets.remove(&task.id).unwrap_or_default();
         let store = self.credential_store.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -794,28 +951,30 @@ impl AppState {
         let staging_root = self.paths.staging_dir();
         let event_tx = tx.clone();
         let task_id = task.id.clone();
+        let job = WorkerJob {
+            manager,
+            store,
+            task,
+            secrets,
+            staging_root,
+            estimated_bytes,
+            stop,
+        };
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Runtime::new()
                     .context("failed to create Tokio runtime")
-                    .and_then(|runtime| {
-                        runtime.block_on(run_one(
-                            &manager,
-                            &store,
-                            &task,
-                            secrets,
-                            staging_root,
-                            stop,
-                            event_tx.clone(),
-                        ))
-                    })
+                    .and_then(|runtime| runtime.block_on(run_one(job, event_tx.clone())))
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("task worker panicked")));
             let (status, error) = match result {
                 Ok(()) => (TaskStatus::Completed, None),
                 Err(error) => {
                     let message = redact(&format!("{error:#}"));
-                    let status = if message.to_ascii_lowercase().contains("stopped") {
+                    let status = if error
+                        .downcast_ref::<crate::installer::InstallStopped>()
+                        .is_some()
+                    {
                         TaskStatus::Stopped
                     } else {
                         TaskStatus::Failed
@@ -842,12 +1001,13 @@ impl AppState {
         tx: &mpsc::Sender<BackendEvent>,
     ) -> Result<()> {
         if let Some(task) = self.queue.tasks().iter().find(|task| task.id == id) {
-            if task.status != TaskStatus::Finalizing {
+            if status == TaskStatus::Completed && task.status != TaskStatus::Finalizing {
                 self.queue
                     .transition(id, TaskStatus::Finalizing, now_seconds())?;
             }
         }
         self.queue.transition(id, status, now_seconds())?;
+        self.reload_pending_recoveries();
         self.touch();
         self.launch_next(tx)
     }
@@ -857,6 +1017,7 @@ impl AppState {
             selection.app_id > 0
                 && !selection.install_dir.as_os_str().is_empty()
                 && !self.queue.has_unfinished_app(selection.app_id)
+                && self.recovery_for(&selection.install_dir).is_none()
         })
     }
 
@@ -869,13 +1030,19 @@ impl AppState {
             bail!("App ID must be greater than zero");
         }
         if !directory.is_absolute() {
-            bail!("安装目录必须是绝对路径：{}", directory.display());
+            bail!(self.i18n.format(
+                "error.install_dir_must_be_absolute",
+                &[("path", &directory.display().to_string())],
+            ));
         }
-        self.settings
+        if self.settings_read_only {
+            bail!(self.i18n.t("settings.read_only").to_string());
+        }
+        let mut candidate = self.settings.clone();
+        candidate
             .install_overrides
             .insert(app_id.to_string(), directory);
-        save_settings(&self.paths.settings_file(), &self.settings)
-            .context("failed to persist the install directory")?;
+        self.commit_settings(candidate)?;
         self.touch();
         Ok(())
     }
@@ -889,7 +1056,10 @@ impl AppState {
             .iter()
             .any(|entry| entry.app_id == app_id);
         if !is_custom {
-            bail!("App {app_id} 是内置精选条目，不能删除");
+            bail!(self.i18n.format(
+                "error.builtin_catalog_cannot_delete",
+                &[("id", &app_id.to_string())],
+            ));
         }
         // Persist the candidate snapshot first; the in-memory catalog and the
         // current selection only change once the file was actually written.
@@ -909,176 +1079,11 @@ impl AppState {
     }
 }
 
-async fn run_one(
-    manager: &SteamcmdManager,
-    store: &CredentialStore,
-    task: &Task,
-    secrets: PendingSecrets,
-    staging_root: PathBuf,
-    stop: Arc<AtomicBool>,
-    tx: mpsc::Sender<BackendEvent>,
-) -> Result<()> {
-    let PendingSecrets {
-        password,
-        beta_password,
-        guard_code,
-    } = secrets;
-    let log_dir = task.log_path.parent().context("task log parent")?;
-    let mut log = TaskLogWriter::create(log_dir, &task.id)?;
-    log.write_line(&format!(
-        "{APP_NAME} {VERSION}: task {} started for App {}",
-        task.id, task.app_id
-    ))?;
-    let log = Arc::new(Mutex::new(log));
-    let log_for_events = log.clone();
-    let event_tx = tx.clone();
-    let last_percent = Arc::new(Mutex::new(None::<f64>));
-    let last_speed_sample = Arc::new(Mutex::new(None::<(std::time::Instant, u64)>));
-    // Every event carries the owning task id so a late event from a finished
-    // task can never be applied to the next task in the queue.
-    let event_task_id = task.id.clone();
-    // This is an advisory hint. install_server remains authoritative for the
-    // Verifying -> Finalizing -> Completed transition and recovery journal.
-    let events = EventForwarder::new(move |event| match event {
-        ProcessEvent::Line { text, .. } => {
-            let safe = redact(&text);
-            if let Ok(mut writer) = log_for_events.lock() {
-                let _ = writer.write_line(&safe);
-            }
-            let _ = event_tx.send(BackendEvent::Line {
-                id: event_task_id.clone(),
-                text: safe,
-            });
-        }
-        ProcessEvent::Progress(progress) => {
-            let mut previous = last_percent
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let raw_percent = progress.monotonic_percent(*previous);
-            *previous = raw_percent;
-            let percent = raw_percent.map(|value| value as f32);
-            drop(previous);
-            let downloaded_bytes = (progress.downloaded_mb.max(0.0) * 1024.0 * 1024.0) as u64;
-            let speed_bytes_per_second = last_speed_sample
-                .lock()
-                .map(|mut sample| {
-                    let now = std::time::Instant::now();
-                    let speed = sample.and_then(|(previous_at, previous_bytes)| {
-                        let elapsed = now.duration_since(previous_at).as_secs_f64();
-                        (elapsed >= 0.2 && downloaded_bytes >= previous_bytes).then_some(
-                            ((downloaded_bytes - previous_bytes) as f64 / elapsed) as u64,
-                        )
-                    });
-                    *sample = Some((now, downloaded_bytes));
-                    speed
-                })
-                .unwrap_or(None);
-            let _ = event_tx.send(BackendEvent::Progress {
-                id: event_task_id.clone(),
-                progress: TaskProgress {
-                    phase: "downloading".into(),
-                    percent,
-                    downloaded_bytes: Some(downloaded_bytes),
-                    total_bytes: progress
-                        .total_mb
-                        .map(|mb| (mb.max(0.0) * 1024.0 * 1024.0) as u64),
-                    speed_bytes_per_second,
-                    last_progress_at: Some(now_seconds()),
-                    message: None,
-                },
-            });
-        }
-        ProcessEvent::State(state) => {
-            let next = match state {
-                crate::process::SteamcmdState::Downloading => Some(TaskStatus::Downloading),
-                crate::process::SteamcmdState::Verifying => Some(TaskStatus::Verifying),
-                crate::process::SteamcmdState::Finalizing => Some(TaskStatus::Finalizing),
-                _ => None,
-            };
-            if let Some(next) = next {
-                let _ = event_tx.send(BackendEvent::Stage {
-                    id: event_task_id.clone(),
-                    status: next,
-                });
-            }
-        }
-        ProcessEvent::Error { message, .. } => {
-            let safe = redact(&message);
-            if let Ok(mut writer) = log_for_events.lock() {
-                let _ = writer.write_line(&safe);
-            }
-            let _ = event_tx.send(BackendEvent::Line {
-                id: event_task_id.clone(),
-                text: safe,
-            });
-        }
-        _ => {}
-    });
-    let _ = tx.send(BackendEvent::Stage {
-        id: task.id.clone(),
-        status: TaskStatus::Downloading,
-    });
-    // Prefer the task's in-memory password. The provider is a fallback that
-    // reads matching DPAPI credentials only if SteamCMD prompts again.
-    let password_provider = if task.options.anonymous || !password.is_empty() {
-        None
-    } else {
-        let store = store.clone();
-        let expected = task
-            .options
-            .username
-            .clone()
-            .context("account username is missing")?;
-        Some(Arc::new(move || -> Result<String> {
-            let credentials = store
-                .load()
-                .context("failed to load saved credentials")?
-                .ok_or_else(|| anyhow::anyhow!("saved credentials were removed"))?;
-            if credentials.username != expected || credentials.password.is_empty() {
-                bail!("saved credentials do not match the task username");
-            }
-            Ok(credentials.password)
-        }) as Arc<dyn Fn() -> Result<String> + Send + Sync>)
-    };
-    let task_directory = log_dir.join(format!("script-{}", task.id));
-    let result = crate::installer::install_server(
-        manager,
-        InstallRequest {
-            app_id: task.app_id,
-            target_dir: task.install_dir.clone(),
-            staging_root,
-            anonymous: task.options.anonymous,
-            username: task.options.username.clone(),
-            beta_branch: task.options.beta_branch.clone(),
-            beta_password: (!beta_password.is_empty()).then_some(beta_password),
-            steam_guard_code: (!guard_code.is_empty()).then_some(guard_code),
-            password: (!password.is_empty()).then_some(password),
-            password_provider,
-            stop_requested: Some(stop),
-            task_directory: Some(task_directory),
-            events: Some(events),
-        },
-    )
-    .await;
-    match result {
-        Ok(summary) => {
-            let mut log = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            log.write_line(&format!(
-                "installation completed; preserved configs: {}, conflicts: {}",
-                summary.preserved.len(),
-                summary.conflicts.len()
-            ))?;
-            if let Some(marker) = &summary.recovery_marker {
-                log.write_line(&format!("recovery marker: {}", marker.display()))?;
-            }
-            Ok(())
-        }
-        Err(error) => {
-            let mut log = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            log.write_line(&format!("installation failed: {error:#}"))?;
-            Err(error)
-        }
-    }
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
 }
 
 fn string_vec(model: &[String]) -> ModelRc<slint::SharedString> {
@@ -1127,7 +1132,6 @@ fn game_model(
             },
             featured: !entry.custom,
             favorite: settings.favorites.contains(&entry.app_id),
-            verified: entry.windows_verified,
         })
         .collect();
     let model: VecModel<GameItem> = VecModel::from(rows);
@@ -1303,6 +1307,10 @@ fn localized_text(i18n: &I18n) -> UiText {
         update_wait_task: text("update.wait_task"),
         update_stop_all: text("update.stop_all"),
         update_cancel: text("update.cancel"),
+        steam_conflict_title: text("steam.conflict_title"),
+        steam_conflict_body: text("steam.conflict_body"),
+        steam_conflict_continue: text("steam.conflict_continue"),
+        steam_conflict_cancel: text("steam.conflict_cancel"),
         export_diagnostics: text("settings.diagnostics"),
         quit_app: text("action.quit_app"),
         view_logs: text("action.view_logs"),
@@ -1324,6 +1332,38 @@ fn request_quit(state: &Arc<Mutex<AppState>>, tx: &mpsc::Sender<Command>) {
     }
     let _ = tx.send(Command::Quit);
     let _ = slint::quit_event_loop();
+}
+
+fn update_session_feedback(
+    i18n: &I18n,
+    session: &crate::updater::UpdateSession,
+) -> Option<(String, String)> {
+    let reason = session
+        .failure_reason
+        .as_deref()
+        .map(redact)
+        .unwrap_or_else(|| i18n.t("update.result.unknown_reason").to_string());
+    match session.phase {
+        crate::updater::UpdatePhase::Completed => Some((
+            i18n.t("update.result.completed_title").to_string(),
+            i18n.format(
+                "update.result.completed_body",
+                &[("version", &session.to_version)],
+            ),
+        )),
+        crate::updater::UpdatePhase::RolledBack => Some((
+            i18n.t("update.result.rolled_back_title").to_string(),
+            i18n.format(
+                "update.result.rolled_back_body",
+                &[("version", &session.from_version), ("reason", &reason)],
+            ),
+        )),
+        crate::updater::UpdatePhase::Failed => Some((
+            i18n.t("update.result.failed_title").to_string(),
+            i18n.format("update.result.failed_body", &[("reason", &reason)]),
+        )),
+        _ => None,
+    }
 }
 
 fn spawn_staged_update(state: &AppState) -> Result<(), String> {
@@ -1377,9 +1417,7 @@ fn task_model(state: &AppState) -> ModelRc<TaskItem> {
                     && (task.status == TaskStatus::Queued || task.status.is_terminal()),
                 // A task that still needs journal recovery is not retryable: doing
                 // so would hide a parked `.previous` directory from the operator.
-                retryable: task.status.is_terminal()
-                    && task.status != TaskStatus::Completed
-                    && recovery.is_none(),
+                retryable: task_is_retryable(task, recovery),
                 recovery_required: recovery.is_some(),
                 recovery_recommended: recovery
                     .map(|state| match state.recommended_action() {
@@ -1398,6 +1436,13 @@ fn task_model(state: &AppState) -> ModelRc<TaskItem> {
         .collect();
     let model: VecModel<TaskItem> = VecModel::from(rows);
     ModelRc::new(model)
+}
+
+fn task_is_retryable(task: &Task, recovery: Option<&RecoveryState>) -> bool {
+    task.status.is_terminal()
+        && task.status != TaskStatus::Completed
+        && task.options.anonymous
+        && recovery.is_none()
 }
 
 fn system_prefers_dark() -> bool {
@@ -1775,75 +1820,137 @@ fn update_version_labels(ui: &MainWindow, state: &AppState) {
 }
 
 fn apply_settings_from_ui(ui: &MainWindow, state: &mut AppState) -> Result<()> {
-    let before = state.settings.clone();
-    let result = apply_settings_values(ui, state);
-    if result.is_err() {
-        state.settings = before;
-        set_dark(ui, &state.settings);
-    }
-    result
+    let candidate = apply_settings_values(ui, &state.settings, &state.i18n)?;
+    state.settings = candidate;
+    set_dark(ui, &state.settings);
+    Ok(())
 }
 
-fn apply_settings_values(ui: &MainWindow, state: &mut AppState) -> Result<()> {
-    state.settings.auto_update = ui.get_auto_update();
-    state.settings.update_channel = match ui.get_update_channel() {
+fn sync_settings_controls(ui: &MainWindow, state: &AppState) {
+    set_dark(ui, &state.settings);
+    ui.set_theme_mode(match state.settings.theme {
+        Theme::Dark => 1,
+        Theme::Light => 2,
+        Theme::System => 0,
+    });
+    ui.set_auto_update(state.settings.auto_update);
+    ui.set_update_channel(match state.settings.update_channel {
+        UpdateChannel::Preview => 1,
+        UpdateChannel::Stable => 0,
+    });
+    ui.set_save_username(state.settings.save_username);
+    ui.set_language_mode(if state.settings.language.starts_with("en") {
+        1
+    } else {
+        0
+    });
+    ui.set_steamcmd_source(match state.settings.steamcmd_source {
+        SteamCmdSource::Manual => 1,
+        SteamCmdSource::Managed => 0,
+    });
+    ui.set_manual_steamcmd_path(
+        state
+            .settings
+            .steamcmd_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_servers_root(
+        state
+            .settings
+            .servers_root
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_proxy_url(
+        state
+            .settings
+            .proxy_url
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
+    );
+}
+
+fn apply_settings_values(ui: &MainWindow, current: &Settings, i18n: &I18n) -> Result<Settings> {
+    let mut settings = current.clone();
+    settings.auto_update = ui.get_auto_update();
+    settings.update_channel = match ui.get_update_channel() {
         1 => UpdateChannel::Preview,
         _ => UpdateChannel::Stable,
     };
-    state.settings.save_username = ui.get_save_username();
+    settings.save_username = ui.get_save_username();
     let theme = match ui.get_theme_mode() {
         1 => Theme::Dark,
         2 => Theme::Light,
         _ => Theme::System,
     };
-    state.settings.theme = theme;
-    state.settings.language = match ui.get_language_mode() {
+    settings.theme = theme;
+    settings.language = match ui.get_language_mode() {
         1 => "en-US".to_string(),
         _ => "zh-CN".to_string(),
     };
-    state.settings.steamcmd_source = match ui.get_steamcmd_source() {
+    settings.steamcmd_source = match ui.get_steamcmd_source() {
         1 => SteamCmdSource::Manual,
         _ => SteamCmdSource::Managed,
     };
     let manual_path = ui.get_manual_steamcmd_path().to_string();
     let manual_path = manual_path.trim();
-    state.settings.steamcmd_path = if manual_path.is_empty() {
-        None
-    } else {
-        let path = PathBuf::from(manual_path);
-        if !path.is_absolute() {
-            bail!("SteamCMD 路径必须是绝对路径：{manual_path}");
-        }
-        if !path.is_file() {
-            bail!("SteamCMD 路径不存在或不是文件：{manual_path}");
-        }
-        Some(path)
-    };
-    if state.settings.steamcmd_source == SteamCmdSource::Manual
-        && state.settings.steamcmd_path.is_none()
-    {
-        bail!("选择手动模式时需要填写 steamcmd.exe 的完整路径");
-    }
+    settings.steamcmd_path = (!manual_path.is_empty()).then(|| PathBuf::from(manual_path));
+    validate_manual_steamcmd(&settings, i18n)?;
     let servers_root = ui.get_servers_root().to_string();
     let servers_root = servers_root.trim();
-    state.settings.servers_root = if servers_root.is_empty() {
+    settings.servers_root = if servers_root.is_empty() {
         None
     } else {
         let path = PathBuf::from(servers_root);
         if !path.is_absolute() {
-            bail!("服务端根目录必须是绝对路径：{servers_root}");
+            bail!(i18n.format("settings.error.root_absolute", &[("path", servers_root)],));
         }
         Some(path)
     };
     let proxy_url = ui.get_proxy_url().to_string();
-    state.settings.proxy_url = if proxy_url.trim().is_empty() {
+    settings.proxy_url = if proxy_url.trim().is_empty() {
         None
     } else {
         let value = proxy_url.trim();
-        validate_proxy_url(value).map_err(|error| anyhow::anyhow!("代理地址无效：{error}"))?;
+        validate_proxy_url(value).map_err(|error| {
+            anyhow::anyhow!(
+                "{}",
+                i18n.format(
+                    "settings.error.proxy_invalid",
+                    &[("detail", &error.to_string())]
+                )
+            )
+        })?;
         Some(value.to_string())
     };
-    set_dark(ui, &state.settings);
+    Ok(settings)
+}
+
+fn validate_manual_steamcmd(settings: &Settings, i18n: &I18n) -> Result<()> {
+    if settings.steamcmd_source == SteamCmdSource::Manual {
+        let Some(path) = settings.steamcmd_path.as_ref() else {
+            bail!(i18n.t("settings.error.manual_path_required").to_string());
+        };
+        let path_text = path.display().to_string();
+        if !path.is_absolute() {
+            bail!(i18n.format(
+                "settings.error.manual_path_absolute",
+                &[("path", &path_text)],
+            ));
+        }
+        if !path.is_file() {
+            bail!(i18n.format(
+                "settings.error.manual_path_missing",
+                &[("path", &path_text)],
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1896,7 +2003,7 @@ fn format_bytes(bytes: u64) -> String {
 /// "打开 / 打开所在目录 / 选择" button appears broken. The shell-mediated call
 /// either succeeds through the shell that is already running or returns an error
 /// code that is shown in the notice line, where the operator can read it.
-fn open_path(ui: &MainWindow, path: &std::path::Path) {
+fn open_path(ui: &MainWindow, i18n: &I18n, path: &std::path::Path) {
     if let Err(error) = shell::open_folder(path) {
         tracing::warn!(
             path = %path.display(),
@@ -1904,7 +2011,7 @@ fn open_path(ui: &MainWindow, path: &std::path::Path) {
             context = %shell::context(),
             "shell open refused"
         );
-        report_open_failure(ui, &error.to_string(), path);
+        report_open_failure(ui, i18n, &error.to_string(), path);
     }
 }
 
@@ -1914,12 +2021,18 @@ fn open_path(ui: &MainWindow, path: &std::path::Path) {
 /// was meant and nothing about the host that refused it, so the notice carries
 /// the path, copies it for pasting into an editor, and the log line carries the
 /// process context (`shell::context`).
-fn report_open_failure(ui: &MainWindow, error: &str, path: &std::path::Path) {
+fn report_open_failure(ui: &MainWindow, i18n: &I18n, error: &str, path: &std::path::Path) {
     let copied = shell::copy_text(&path.display().to_string());
     let message = if copied {
-        format!("打开失败：{error}｜路径已复制到剪贴板：{}", path.display())
+        i18n.format(
+            "notice.open_failed_copied",
+            &[("error", error), ("path", &path.display().to_string())],
+        )
     } else {
-        format!("打开失败：{error}｜路径：{}", path.display())
+        i18n.format(
+            "notice.open_failed",
+            &[("error", error), ("path", &path.display().to_string())],
+        )
     };
     ui.set_notice(message.clone().into());
     ui.set_settings_hint(message.into());
@@ -1931,13 +2044,19 @@ fn report_open_failure(ui: &MainWindow, error: &str, path: &std::path::Path) {
 /// shell had to accept the request *and* had to have a folder handler. The file
 /// has a handler that does not need the shell at all (`shell::open_file` falls
 /// back to notepad), so the log stays reachable from a restricted session.
-fn open_logs(ui: &MainWindow, logs_dir: &std::path::Path) {
+fn open_logs(ui: &MainWindow, i18n: &I18n, logs_dir: &std::path::Path) {
     let app_log = logs_dir.join("app.log");
     let mut first_failure = None;
     if app_log.is_file() {
         match shell::open_file(&app_log) {
             Ok(()) => {
-                ui.set_notice(format!("已打开日志：{}", app_log.display()).into());
+                ui.set_notice(
+                    i18n.format(
+                        "notice.log_opened",
+                        &[("path", &app_log.display().to_string())],
+                    )
+                    .into(),
+                );
                 return;
             }
             Err(error) => {
@@ -1947,7 +2066,13 @@ fn open_logs(ui: &MainWindow, logs_dir: &std::path::Path) {
         }
     }
     match shell::open_folder(logs_dir) {
-        Ok(()) => ui.set_notice(format!("已打开日志目录：{}", logs_dir.display()).into()),
+        Ok(()) => ui.set_notice(
+            i18n.format(
+                "notice.log_dir_opened",
+                &[("path", &logs_dir.display().to_string())],
+            )
+            .into(),
+        ),
         Err(error) => {
             tracing::warn!(
                 path = %logs_dir.display(),
@@ -1964,7 +2089,7 @@ fn open_logs(ui: &MainWindow, logs_dir: &std::path::Path) {
             } else {
                 logs_dir
             };
-            report_open_failure(ui, &combined, subject);
+            report_open_failure(ui, i18n, &combined, subject);
         }
     }
 }
@@ -2009,7 +2134,8 @@ fn init_logging(paths: &DataPaths) {
 }
 
 pub fn run() -> Result<()> {
-    let paths = DataPaths::from_executable(std::env::current_exe()?);
+    let current_exe = std::env::current_exe()?;
+    let paths = DataPaths::from_executable(current_exe.clone());
     let fresh_install = !paths.settings_file().exists();
     let expired_logs = cleanup_old_logs(&paths.logs_dir(), TASK_LOG_RETENTION).unwrap_or(0);
     init_logging(&paths);
@@ -2019,13 +2145,44 @@ pub fn run() -> Result<()> {
     }
     // A successful update leaves its helper's old image next to the program
     // file; only a launch without that process can delete it.
-    let removed_backups = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-        .map(|dir| crate::updater::cleanup_stale_backups(&dir))
+    let removed_backups = current_exe
+        .parent()
+        .zip(current_exe.file_name().and_then(|name| name.to_str()))
+        .map(|(dir, name)| crate::updater::cleanup_stale_backups(dir, name))
         .unwrap_or(0);
     if removed_backups > 0 {
         tracing::info!(count = removed_backups, "removed stale update backups");
+    }
+    let session_store = crate::updater::SessionStore::new(&paths.data_dir());
+    let previous_session = match session_store.load() {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(%error, "failed to read the previous update session");
+            None
+        }
+    };
+    let active_update = previous_session
+        .as_ref()
+        .filter(|session| {
+            matches!(
+                session.phase,
+                crate::updater::UpdatePhase::Downloading
+                    | crate::updater::UpdatePhase::Verifying
+                    | crate::updater::UpdatePhase::WaitingForExit
+                    | crate::updater::UpdatePhase::BackingUp
+                    | crate::updater::UpdatePhase::Replacing
+                    | crate::updater::UpdatePhase::HealthChecking
+                    | crate::updater::UpdatePhase::RollingBack
+            )
+        })
+        .map(|session| session.new_exe.as_path());
+    let expired_updates = crate::updater::cleanup_old_update_downloads(
+        &paths.updates_dir(),
+        Duration::from_secs(7 * 24 * 60 * 60),
+        active_update,
+    );
+    if expired_updates > 0 {
+        tracing::info!(count = expired_updates, "removed old update downloads");
     }
     let mut state = AppState::initialize(paths.clone())?;
     if fresh_install {
@@ -2038,33 +2195,33 @@ pub fn run() -> Result<()> {
     // The update helper replaced this executable and is waiting for proof that
     // the new build really starts. The marker is written only after the window
     // exists, so a build that cannot create its UI is still rolled back.
-    if let Ok(Some(session)) = crate::updater::SessionStore::new(&paths.data_dir()).load() {
-        if session.phase == crate::updater::UpdatePhase::HealthChecking {
-            if let Err(error) =
-                crate::updater::mark_ready(&paths.updater_dir().join("update-session.json"))
-            {
-                tracing::warn!(%error, "failed to write the update ready marker");
+    let mut startup_update_feedback = None;
+    if let Some(mut session) = previous_session {
+        match session.phase {
+            crate::updater::UpdatePhase::HealthChecking => {
+                if let Err(error) =
+                    crate::updater::mark_ready(&paths.updater_dir().join("update-session.json"))
+                {
+                    tracing::warn!(%error, "failed to write the update ready marker");
+                }
             }
+            crate::updater::UpdatePhase::Completed
+            | crate::updater::UpdatePhase::RolledBack
+            | crate::updater::UpdatePhase::Failed
+                if !session.result_reported =>
+            {
+                startup_update_feedback = update_session_feedback(&state.i18n, &session);
+                session.result_reported = true;
+                session.touch();
+                if let Err(error) = session_store.save(&session) {
+                    tracing::warn!(%error, "failed to acknowledge the update result");
+                }
+            }
+            _ => {}
         }
     }
     ui.set_version(VERSION.into());
-    set_dark(&ui, &state.settings);
-    ui.set_theme_mode(match state.settings.theme {
-        Theme::Dark => 1,
-        Theme::Light => 2,
-        Theme::System => 0,
-    });
-    ui.set_auto_update(state.settings.auto_update);
-    ui.set_update_channel(match state.settings.update_channel {
-        UpdateChannel::Preview => 1,
-        UpdateChannel::Stable => 0,
-    });
-    ui.set_save_username(state.settings.save_username);
-    ui.set_language_mode(if state.settings.language.starts_with("en") {
-        1
-    } else {
-        0
-    });
+    sync_settings_controls(&ui, &state);
     ui.set_labels(localized_text(&state.i18n));
     ui.set_notice(state.i18n.t("notice.ready_to_choose").into());
     ui.set_updater_state(state.i18n.t("status.not_checked").into());
@@ -2098,36 +2255,6 @@ pub fn run() -> Result<()> {
             .servers_root
             .as_ref()
             .is_none_or(|path| path.is_absolute()),
-    );
-    ui.set_steamcmd_source(match state.settings.steamcmd_source {
-        SteamCmdSource::Manual => 1,
-        SteamCmdSource::Managed => 0,
-    });
-    ui.set_manual_steamcmd_path(
-        state
-            .settings
-            .steamcmd_path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default()
-            .into(),
-    );
-    ui.set_servers_root(
-        state
-            .settings
-            .servers_root
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default()
-            .into(),
-    );
-    ui.set_proxy_url(
-        state
-            .settings
-            .proxy_url
-            .as_deref()
-            .unwrap_or_default()
-            .into(),
     );
     let saved_credentials = state.credential_store.load().ok().flatten();
     ui.set_save_password(
@@ -2276,17 +2403,29 @@ pub fn run() -> Result<()> {
                         // Persist once per sweep: one write instead of one per app,
                         // and a failed write must not lose the in-memory values.
                         if fetched > 0 {
-                            if let Err(error) = state.catalog.save(&state.paths) {
+                            let text = if let Err(error) = state.catalog.save(&state.paths) {
                                 tracing::warn!(%error, "failed to persist the version cache");
-                            }
-                            let text = if failed == 0 {
-                                format!("版本信息已更新（{fetched} 个服务端）")
+                                state.i18n.format(
+                                    "notice.versions_not_saved",
+                                    &[("detail", &error.to_string())],
+                                )
+                            } else if failed == 0 {
+                                state.i18n.format(
+                                    "notice.versions_updated",
+                                    &[("count", &fetched.to_string())],
+                                )
                             } else {
-                                format!("版本信息已更新 {fetched} 个，{failed} 个暂时取不到")
+                                state.i18n.format(
+                                    "notice.versions_partial",
+                                    &[
+                                        ("fetched", &fetched.to_string()),
+                                        ("failed", &failed.to_string()),
+                                    ],
+                                )
                             };
                             ui.set_notice(text.into());
                         } else if failed > 0 {
-                            ui.set_notice("版本信息暂时取不到，已保留上次结果".into());
+                            ui.set_notice(state.i18n.t("notice.versions_unavailable").into());
                         }
                         state.touch();
                     }
@@ -2372,10 +2511,42 @@ pub fn run() -> Result<()> {
                     BackendEvent::UpdateCheckSettled => {
                         state.update_check_in_flight = false;
                     }
+                    BackendEvent::SteamConflict => {
+                        ui.set_steam_conflict_open(true);
+                    }
                 }
             }
             let lines = logs.lock().map(|lines| lines.clone()).unwrap_or_default();
-            if let Ok(state) = state.lock() {
+            if let Ok(mut state) = state.lock() {
+                let now = now_seconds();
+                let active_progress = state.queue.active_task().map(|task| {
+                    (
+                        task.id.clone(),
+                        task.progress
+                            .last_progress_at
+                            .or(task.started_at)
+                            .unwrap_or(now),
+                    )
+                });
+                if let Some((task_id, anchor)) = active_progress {
+                    if state
+                        .stall_warning
+                        .as_ref()
+                        .is_some_and(|(known_id, known_anchor)| {
+                            known_id != &task_id || *known_anchor != anchor
+                        })
+                    {
+                        state.stall_warning = None;
+                    }
+                    if now.saturating_sub(anchor) >= 10 * 60
+                        && state.stall_warning.is_none()
+                    {
+                        ui.set_notice(state.i18n.t("notice.stall_warning").into());
+                        state.stall_warning = Some((task_id, anchor));
+                    }
+                } else {
+                    state.stall_warning = None;
+                }
                 refresh(
                     &ui,
                     &state,
@@ -2406,7 +2577,7 @@ pub fn run() -> Result<()> {
         if let Some(entry) = entries.get(index as usize) {
             state.selection = Some(state.selection_for(entry));
             state.settings.last_selected_app_id = Some(entry.app_id);
-            let _ = save_settings(&state.paths.settings_file(), &state.settings);
+            let _ = state.persist_settings();
             update_selection(&ui, &mut state);
         }
     });
@@ -2433,7 +2604,7 @@ pub fn run() -> Result<()> {
                 .join(format!("App-{app_id}")),
         });
         state.settings.last_selected_app_id = Some(app_id);
-        let _ = save_settings(&state.paths.settings_file(), &state.settings);
+        let _ = state.persist_settings();
         state.touch();
         update_selection(&ui, &mut state);
     });
@@ -2459,7 +2630,7 @@ pub fn run() -> Result<()> {
         let filter = ui.get_catalog_filter();
         if state.settings.last_catalog_filter != filter {
             state.settings.last_catalog_filter = filter;
-            let _ = save_settings(&state.paths.settings_file(), &state.settings);
+            let _ = state.persist_settings();
         }
         let genre = ui.get_catalog_genre();
         let entries = visible_entries(&state, &ui.get_search_text(), filter, genre.as_str());
@@ -2510,16 +2681,29 @@ pub fn run() -> Result<()> {
             .get(index as usize)
             .map(|entry| entry.app_id);
         let Some(app_id) = app_id else { return };
+        if state.settings_read_only {
+            let message = state.i18n.t("settings.read_only").to_string();
+            ui.set_settings_hint(message.clone().into());
+            ui.set_notice(message.into());
+            return;
+        }
 
         let mut settings = state.settings.clone();
         if !settings.favorites.remove(&app_id) {
             settings.favorites.insert(app_id);
         }
-        if let Err(error) = save_settings(&state.paths.settings_file(), &settings) {
-            ui.set_notice(format!("收藏保存失败：{error}").into());
+        if let Err(error) = state.commit_settings(settings) {
+            ui.set_notice(
+                state
+                    .i18n
+                    .format(
+                        "notice.favorite_save_failed",
+                        &[("detail", &error.to_string())],
+                    )
+                    .into(),
+            );
             return;
         }
-        state.settings = settings;
         state.touch();
         let entries = visible_entries(&state, &query, filter, genre.as_str());
         ui.set_games(game_model(
@@ -2741,7 +2925,7 @@ pub fn run() -> Result<()> {
             return;
         }
         if let Err(error) = shell::open_file(&task.log_path) {
-            report_open_failure(&ui, &error.to_string(), &task.log_path);
+            report_open_failure(&ui, &state.i18n, &error.to_string(), &task.log_path);
         }
     });
     // ---------------------------------------------------------------- 选择目录
@@ -2753,10 +2937,10 @@ pub fn run() -> Result<()> {
     let weak = ui.as_weak();
     ui.on_browse_install_dir(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let (app_id, initial) = {
+        let (app_id, initial, picker_title, picker_failed) = {
             let Ok(state) = state.lock() else { return };
             let Some(selection) = state.selection.clone() else {
-                ui.set_notice("先在上方选择一个服务端，再选择安装目录。".into());
+                ui.set_notice(state.i18n.t("notice.choose_server_first").into());
                 return;
             };
             let initial = selection
@@ -2764,15 +2948,19 @@ pub fn run() -> Result<()> {
                 .parent()
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| state.settings.servers_root(&state.paths));
-            (selection.app_id, initial)
+            (
+                selection.app_id,
+                initial,
+                state.i18n.t("dialog.pick_install_dir").to_string(),
+                state.i18n.t("notice.picker_failed").to_string(),
+            )
         };
         let state = state.clone();
         let handle = ui.as_weak();
         let dialog = std::thread::Builder::new()
             .name("pick-install-dir".into())
             .spawn(move || {
-                let Some(picked) = shell::pick_folder("选择服务端安装目录", Some(&initial))
-                else {
+                let Some(picked) = shell::pick_folder(&picker_title, Some(&initial)) else {
                     return;
                 };
                 let _ = slint::invoke_from_event_loop(move || {
@@ -2792,12 +2980,20 @@ pub fn run() -> Result<()> {
                         }
                     }
                     update_selection(&ui, &mut state);
-                    ui.set_notice(format!("安装目录已保存：{}", picked.display()).into());
+                    ui.set_notice(
+                        state
+                            .i18n
+                            .format(
+                                "notice.install_dir_saved",
+                                &[("path", &picked.display().to_string())],
+                            )
+                            .into(),
+                    );
                 });
             });
         if let Err(error) = dialog {
             tracing::warn!(%error, "failed to start the folder picker");
-            ui.set_notice("无法打开目录选择窗口，请直接粘贴完整路径。".into());
+            ui.set_notice(picker_failed.into());
         }
     });
 
@@ -2809,12 +3005,12 @@ pub fn run() -> Result<()> {
         let Some(ui) = weak.upgrade() else { return };
         let Ok(mut state) = state.lock() else { return };
         let Some(app_id) = state.selection.as_ref().map(|selection| selection.app_id) else {
-            ui.set_notice("先选择一个服务端，再填写安装目录。".into());
+            ui.set_notice(state.i18n.t("notice.choose_server_to_edit_dir").into());
             return;
         };
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            ui.set_notice("安装目录不能为空。".into());
+            ui.set_notice(state.i18n.t("notice.install_dir_empty").into());
             return;
         }
         let directory = std::path::PathBuf::from(trimmed);
@@ -2826,7 +3022,15 @@ pub fn run() -> Result<()> {
             selection.install_dir = directory.clone();
         }
         update_selection(&ui, &mut state);
-        ui.set_notice(format!("安装目录已保存：{}", directory.display()).into());
+        ui.set_notice(
+            state
+                .i18n
+                .format(
+                    "notice.install_dir_saved",
+                    &[("path", &directory.display().to_string())],
+                )
+                .into(),
+        );
     });
 
     let state = state_arc.clone();
@@ -2841,11 +3045,14 @@ pub fn run() -> Result<()> {
             .unwrap_or_default();
         let handle = ui.as_weak();
         let hint_state_for_pick = hint_state.clone();
+        let picker_title = hint_state
+            .lock()
+            .map(|state| state.i18n.t("dialog.pick_servers_root").to_string())
+            .unwrap_or_default();
         let dialog = std::thread::Builder::new()
             .name("pick-servers-root".into())
             .spawn(move || {
-                let Some(picked) = shell::pick_folder("选择服务端根目录", Some(&initial))
-                else {
+                let Some(picked) = shell::pick_folder(&picker_title, Some(&initial)) else {
                     return;
                 };
                 let hint = hint_state_for_pick
@@ -2873,7 +3080,7 @@ pub fn run() -> Result<()> {
     let weak = ui.as_weak();
     ui.on_browse_steamcmd(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let (executable, fallback) = {
+        let (executable, fallback, i18n) = {
             let Ok(state) = state.lock() else { return };
             let dir = state.settings.steamcmd_dir(&state.paths);
             let fallback = if dir.exists() {
@@ -2881,7 +3088,11 @@ pub fn run() -> Result<()> {
             } else {
                 state.paths.data_dir()
             };
-            (state.settings.steamcmd_path.clone(), fallback)
+            (
+                state.settings.steamcmd_path.clone(),
+                fallback,
+                state.i18n.clone(),
+            )
         };
         // "打开所在目录" should land on the file itself when it exists, which is
         // what the shell's reveal verb does; otherwise show the folder.
@@ -2890,7 +3101,7 @@ pub fn run() -> Result<()> {
             .filter(|path| path.is_file())
             .is_some_and(|path| shell::reveal_path(path).is_ok());
         if !revealed {
-            open_path(&ui, &fallback);
+            open_path(&ui, &i18n, &fallback);
         }
     });
 
@@ -2910,10 +3121,14 @@ pub fn run() -> Result<()> {
                 .unwrap_or_else(|| state.paths.data_dir())
         };
         let handle = ui.as_weak();
+        let picker_title = hint_state
+            .lock()
+            .map(|state| state.i18n.t("dialog.pick_steamcmd").to_string())
+            .unwrap_or_default();
         let dialog = std::thread::Builder::new()
             .name("pick-steamcmd".into())
             .spawn(move || {
-                let Some(picked) = shell::pick_file("选择 steamcmd.exe", Some(&initial)) else {
+                let Some(picked) = shell::pick_file(&picker_title, Some(&initial)) else {
                     return;
                 };
                 let _ = slint::invoke_from_event_loop(move || {
@@ -2943,34 +3158,41 @@ pub fn run() -> Result<()> {
     let weak = ui.as_weak();
     ui.on_open_install_dir(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let target = {
+        let (target, i18n) = {
             let Ok(state) = state.lock() else { return };
-            if ui.get_page() == 2 {
+            let target = if ui.get_page() == 2 {
                 state.settings.servers_root(&state.paths)
             } else {
                 let Some(selection) = &state.selection else {
-                    ui.set_notice("尚未选择服务端。".into());
+                    ui.set_notice(state.i18n.t("notice.no_server_selected").into());
                     return;
                 };
                 selection.install_dir.clone()
-            }
+            };
+            (target, state.i18n.clone())
         };
         if !target.exists() {
-            ui.set_notice(format!("该服务端还没有安装到 {}。", target.display()).into());
+            ui.set_notice(
+                i18n.format(
+                    "notice.not_installed_at",
+                    &[("path", &target.display().to_string())],
+                )
+                .into(),
+            );
             return;
         }
-        open_path(&ui, &target);
+        open_path(&ui, &i18n, &target);
     });
     let state = state_arc.clone();
     let weak = ui.as_weak();
     ui.on_open_log_dir(move || {
         let Some(ui) = weak.upgrade() else { return };
-        let target = {
+        let (target, i18n) = {
             let Ok(state) = state.lock() else { return };
-            state.paths.logs_dir()
+            (state.paths.logs_dir(), state.i18n.clone())
         };
         let _ = std::fs::create_dir_all(&target);
-        open_logs(&ui, &target);
+        open_logs(&ui, &i18n, &target);
     });
     let tx = command_tx.clone();
     ui.on_refresh_versions(move || {
@@ -3041,6 +3263,22 @@ pub fn run() -> Result<()> {
             ui.set_update_confirm_open(false);
         }
     });
+    let weak_ui = ui.as_weak();
+    let tx_steam_continue = command_tx.clone();
+    ui.on_steam_conflict_continue(move || {
+        if let Some(ui) = weak_ui.upgrade() {
+            ui.set_steam_conflict_open(false);
+        }
+        let _ = tx_steam_continue.send(Command::ConfirmSteamConflict);
+    });
+    let weak_ui = ui.as_weak();
+    let tx_steam_cancel = command_tx.clone();
+    ui.on_steam_conflict_cancel(move || {
+        if let Some(ui) = weak_ui.upgrade() {
+            ui.set_steam_conflict_open(false);
+        }
+        let _ = tx_steam_cancel.send(Command::CancelSteamConflict);
+    });
 
     let _state = state_arc.clone();
     let state = state_arc.clone();
@@ -3051,11 +3289,33 @@ pub fn run() -> Result<()> {
     ui.on_settings_changed(move || {
         let Some(ui) = weak.upgrade() else { return };
         let Ok(mut state) = state.lock() else { return };
-        if let Err(error) = apply_settings_from_ui(&ui, &mut state) {
-            ui.set_settings_hint(redact(&format!("{error:#}")).into());
-            ui.set_notice(redact(&format!("{error:#}")).into());
+        if state.settings_read_only {
+            sync_settings_controls(&ui, &state);
+            let message = state.i18n.t("settings.read_only").to_string();
+            ui.set_settings_hint(message.clone().into());
+            ui.set_notice(message.into());
             return;
         }
+        let candidate = match apply_settings_values(&ui, &state.settings, &state.i18n) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                ui.set_settings_hint(redact(&format!("{error:#}")).into());
+                ui.set_notice(redact(&format!("{error:#}")).into());
+                return;
+            }
+        };
+        if let Err(error) = state.commit_settings(candidate) {
+            sync_settings_controls(&ui, &state);
+            let notice = format!(
+                "{}: {}",
+                state.i18n.t("settings.save_failed"),
+                redact(&format!("{error:#}"))
+            );
+            ui.set_settings_hint(notice.clone().into());
+            ui.set_notice(notice.into());
+            return;
+        }
+        set_dark(&ui, &state.settings);
         let username = ui.get_username().to_string();
         let save_username = ui.get_save_username();
         let save_password = ui.get_save_password();
@@ -3070,7 +3330,6 @@ pub fn run() -> Result<()> {
         // when the credential store refuses (for example "remember username" with
         // an empty field). Chaining the two writes made a credential problem look
         // like a settings problem and silently dropped the change.
-        let settings_result = save_settings(&state.paths.settings_file(), &state.settings);
         let credential_result = if mode == CredentialSaveMode::None {
             state
                 .credential_store
@@ -3100,19 +3359,19 @@ pub fn run() -> Result<()> {
                 .save(mode, &credentials)
                 .map(|()| credentials.clone())
         };
-        let settings_ok = settings_result.is_ok();
         let saved_text = state.i18n.t("settings.saved").to_string();
-        let failed_text = state.i18n.t("settings.save_failed").to_string();
-        let notice = match (settings_result, credential_result) {
-            (Ok(()), Ok(_)) => saved_text.clone(),
-            (Ok(()), Err(error)) => {
-                format!("{saved_text}（凭据未写入：{error:#}）")
-            }
-            (Err(error), _) => format!("{failed_text}: {error:#}"),
+        let notice = match credential_result {
+            Ok(_) => saved_text.clone(),
+            Err(error) => format!(
+                "{} {}",
+                saved_text,
+                state.i18n.format(
+                    "notice.credentials_not_saved",
+                    &[("detail", &format!("{error:#}"))]
+                )
+            ),
         };
-        // Language and paths only take effect once the settings were persisted;
-        // applying them before a failed write would silently diverge from disk.
-        if settings_ok {
+        {
             let language = state.settings.language.clone();
             let locales = state.paths.locales_dir();
             state.i18n.set_language(&language);
@@ -3210,13 +3469,31 @@ pub fn run() -> Result<()> {
     ui.on_choose_theme(move |mode| {
         let Some(ui) = weak.upgrade() else { return };
         let Ok(mut state) = state.lock() else { return };
-        state.settings.theme = match mode {
+        if state.settings_read_only {
+            sync_settings_controls(&ui, &state);
+            let message = state.i18n.t("settings.read_only").to_string();
+            ui.set_settings_hint(message.clone().into());
+            ui.set_notice(message.into());
+            return;
+        }
+        let mut candidate = state.settings.clone();
+        candidate.theme = match mode {
             1 => Theme::Dark,
             2 => Theme::Light,
             _ => Theme::System,
         };
-        set_dark(&ui, &state.settings);
-        let _ = save_settings(&state.paths.settings_file(), &state.settings);
+        if let Err(error) = state.commit_settings(candidate) {
+            sync_settings_controls(&ui, &state);
+            let message = format!(
+                "{}: {}",
+                state.i18n.t("settings.save_failed"),
+                redact(&format!("{error:#}"))
+            );
+            ui.set_settings_hint(message.clone().into());
+            ui.set_notice(message.into());
+        } else {
+            set_dark(&ui, &state.settings);
+        }
     });
 
     let weak = ui.as_weak();
@@ -3231,20 +3508,38 @@ pub fn run() -> Result<()> {
     ui.on_setup_finish(move || {
         let Some(ui) = weak.upgrade() else { return };
         let Ok(mut state) = state.lock() else { return };
-        if let Err(error) = apply_settings_from_ui(&ui, &mut state) {
-            ui.set_setup_hint(redact(&format!("{error:#}")).into());
+        if state.settings_read_only {
+            sync_settings_controls(&ui, &state);
+            ui.set_setup_open(false);
+            let message = state.i18n.t("settings.read_only").to_string();
+            ui.set_settings_hint(message.clone().into());
+            ui.set_notice(message.into());
             return;
         }
+        let mut candidate = match apply_settings_values(&ui, &state.settings, &state.i18n) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                ui.set_setup_hint(redact(&format!("{error:#}")).into());
+                return;
+            }
+        };
         // The first-run overlay is part of the main window's UI tree. It is
         // hidden rather than removed, so finish must close only that overlay.
         // Persist the choice as a best-effort marker; an unwritable settings
         // file must not trap the operator in the guide.
-        state.settings.setup_complete = true;
-        let save_error = save_settings(&state.paths.settings_file(), &state.settings).err();
+        candidate.setup_complete = true;
+        let save_error = state.commit_settings(candidate).err();
+        if save_error.is_some() {
+            sync_settings_controls(&ui, &state);
+        } else {
+            set_dark(&ui, &state.settings);
+        }
         ui.set_setup_open(false);
         ui.set_setup_hint("".into());
         let message = match save_error {
-            Some(error) => format!("设置保存失败：{error}"),
+            Some(error) => state
+                .i18n
+                .format("settings.save_failed", &[("detail", &error.to_string())]),
             None => state.i18n.t("settings.saved").to_string(),
         };
         ui.set_settings_hint(message.clone().into());
@@ -3334,6 +3629,10 @@ pub fn run() -> Result<()> {
 
     let state = state_arc.clone();
     let command_tx_for_exit = command_tx.clone();
+    let command_failure_message = state
+        .lock()
+        .map(|state| state.i18n.t("error.command_worker_failed").to_string())
+        .unwrap_or_else(|_| "Command worker panicked; restart the application.".into());
     let worker = std::thread::spawn(move || {
         while let Ok(command) = command_rx.recv() {
             if matches!(command, Command::Quit) {
@@ -3356,7 +3655,7 @@ pub fn run() -> Result<()> {
                 }
                 Err(_) => {
                     let _ = event_tx.send(BackendEvent::Notice {
-                        message: "命令处理失败，请重启应用".into(),
+                        message: command_failure_message.clone(),
                         error: true,
                     });
                 }
@@ -3383,16 +3682,40 @@ pub fn run() -> Result<()> {
             ui.set_steamcmd_path(manager.executable().display().to_string().into());
         }
         update_selection(&ui, &mut state);
+        let mut startup_feedback = startup_update_feedback.take();
+        if let Some(warning) = state.settings_warning.take() {
+            let message = if state.settings_read_only {
+                state.i18n.t("settings.read_only").to_string()
+            } else if let Some(path) = &state.settings_recovery_path {
+                state.i18n.format(
+                    "settings.recovered_warning",
+                    &[("path", &path.display().to_string())],
+                )
+            } else {
+                warning
+            };
+            ui.set_settings_hint(message.clone().into());
+            ui.set_notice(message.clone().into());
+            if let Some((_, existing)) = &mut startup_feedback {
+                existing.push_str("\n\n");
+                existing.push_str(&message);
+            } else {
+                startup_feedback =
+                    Some((state.i18n.t("settings.warning_title").to_string(), message));
+            }
+        }
         if let Some(warning) = state.catalog.warning() {
             ui.set_notice(warning.into());
         }
         if let Some(backup) = state.queue_quarantine.take() {
             ui.set_notice(
-                format!(
-                    "任务队列文件已损坏，已隔离到 {} 并新建空队列",
-                    backup.display()
-                )
-                .into(),
+                state
+                    .i18n
+                    .format(
+                        "notice.queue_quarantined",
+                        &[("path", &backup.display().to_string())],
+                    )
+                    .into(),
             );
         }
         let interrupted = state.queue.interrupted_ids().len();
@@ -3422,6 +3745,12 @@ pub fn run() -> Result<()> {
                     .into(),
             );
         }
+        if let Some((title, message)) = startup_feedback {
+            ui.set_feedback_title(title.into());
+            ui.set_feedback_message(message.clone().into());
+            ui.set_feedback_open(true);
+            ui.set_notice(message.into());
+        }
         // Auto-update is an explicit setting, so it must actually run at startup.
         // It is throttled to once per day and only checks the version; installing
         // still requires the verified download path.
@@ -3431,7 +3760,7 @@ pub fn run() -> Result<()> {
             if now.saturating_sub(last) >= 24 * 60 * 60 {
                 let _ = command_tx.send(Command::CheckUpdates { download: false });
                 state.settings.last_catalog_refresh = Some(now);
-                let _ = save_settings(&state.paths.settings_file(), &state.settings);
+                let _ = state.persist_settings();
             }
         }
         // Version information is a cache, so the startup sweep only asks for
@@ -3478,7 +3807,7 @@ pub fn run() -> Result<()> {
         state.settings.window_height = logical.height.round().max(640.0) as u32;
         state.settings.window_maximized = ui.window().is_maximized();
         let _ = state.queue.persist();
-        let _ = save_settings(&state.paths.settings_file(), &state.settings);
+        let _ = state.persist_settings();
     }
     Ok(())
 }
@@ -3592,5 +3921,374 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn start_command(app_id: u32, install_dir: PathBuf) -> Command {
+        Command::Start {
+            id: format!("{app_id}-{}", uuid::Uuid::new_v4()),
+            app_id,
+            name: format!("App {app_id}"),
+            install_dir,
+            kind: TaskKind::Install,
+            options: Box::new(TaskOptions {
+                login_mode: "anonymous".into(),
+                anonymous: true,
+                ..TaskOptions::default()
+            }),
+            password: String::new(),
+            beta_password: String::new(),
+            guard_code: String::new(),
+        }
+    }
+
+    #[test]
+    fn queued_task_becomes_failed_when_manager_configuration_is_invalid() {
+        let root = std::env::temp_dir().join(format!(
+            "steamserver-queued-failure-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = DataPaths::from_root(&root);
+        let mut state = AppState::initialize(paths).expect("initialize app state");
+        state.settings.steamcmd_source = SteamCmdSource::Manual;
+        state.settings.steamcmd_path = None;
+        let (events, _receiver) = mpsc::channel();
+        let install_dir = root.join("servers").join("740");
+        state
+            .start(start_command(740, install_dir), &events)
+            .expect("start should turn the configuration error into a task failure");
+        let task = state.queue.tasks().first().expect("queued task recorded");
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert!(task
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("steamcmd.exe")));
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unfinished_recovery_gate_blocks_new_and_retried_tasks() {
+        let root = std::env::temp_dir().join(format!(
+            "steamserver-recovery-gate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = DataPaths::from_root(&root);
+        let mut state = AppState::initialize(paths).expect("initialize app state");
+        let entry = state.catalog.featured().first().cloned().unwrap();
+        let selection = state.selection_for(&entry);
+        state.selection = Some(selection.clone());
+        state.pending_recoveries.push(RecoveryState {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            app_id: selection.app_id,
+            target_dir: selection.install_dir.clone(),
+            staged_dir: selection
+                .install_dir
+                .parent()
+                .unwrap()
+                .join(".staging")
+                .join("staged"),
+            previous_dir: None,
+            phase: InstallPhase::Finalizing,
+            marker_complete_switch: true,
+            previous_switched: false,
+            target_published: false,
+            configs_preserved: false,
+            updated_at: 1,
+        });
+        assert!(!state.can_start());
+        let (events, _receiver) = mpsc::channel();
+        assert!(state
+            .start(
+                start_command(selection.app_id, selection.install_dir),
+                &events,
+            )
+            .is_err());
+        assert!(state.queue.tasks().is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn runtime_task_failure_reloads_its_recovery_journal_before_next_start() {
+        let root = std::env::temp_dir().join(format!(
+            "steamserver-runtime-recovery-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = DataPaths::from_root(&root);
+        let mut state = AppState::initialize(paths.clone()).expect("initialize app state");
+        let target = paths.servers_dir().join("runtime");
+        let staged = paths.staging_dir().join("staged-runtime");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let recovery = RecoveryState {
+            session_id: session_id.clone(),
+            app_id: 740,
+            target_dir: target.clone(),
+            staged_dir: staged,
+            previous_dir: None,
+            phase: InstallPhase::Downloading,
+            marker_complete_switch: false,
+            previous_switched: false,
+            target_published: false,
+            configs_preserved: false,
+            updated_at: 1,
+        };
+        crate::installer::write_recovery_marker(&paths.staging_dir().join(".recovery"), &recovery)
+            .unwrap();
+        let id = "740-runtime";
+        let mut task = Task::new(
+            id,
+            740,
+            "Runtime test",
+            TaskKind::Install,
+            target.clone(),
+            1,
+        );
+        task.staging_dir = paths.staging_dir().join("740-runtime");
+        state.queue.enqueue(task).unwrap();
+        let now = now_seconds();
+        state.queue.start_next(now).unwrap();
+        state
+            .queue
+            .transition(id, TaskStatus::Downloading, now)
+            .unwrap();
+        let (events, _receiver) = mpsc::channel();
+        state.finish(id, TaskStatus::Failed, &events).unwrap();
+        assert!(state
+            .pending_recoveries
+            .iter()
+            .any(|state| state.session_id == session_id));
+        let entry = state.catalog.featured().first().cloned().unwrap();
+        let mut selection = state.selection_for(&entry);
+        selection.install_dir = target;
+        state.selection = Some(selection);
+        assert!(!state.can_start());
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recovery_state_clears_even_when_temporary_script_cleanup_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "steamserver-recovery-lock-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = DataPaths::from_root(&root);
+        let mut state = AppState::initialize(paths.clone()).expect("initialize app state");
+        let target = paths.servers_dir().join("recover-lock");
+        let staged = paths.staging_dir().join("staged-recovery-lock");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("download.part"), b"partial").unwrap();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let recovery = RecoveryState {
+            session_id: session_id.clone(),
+            app_id: 740,
+            target_dir: target.clone(),
+            staged_dir: staged.clone(),
+            previous_dir: None,
+            phase: InstallPhase::Downloading,
+            marker_complete_switch: false,
+            previous_switched: false,
+            target_published: false,
+            configs_preserved: false,
+            updated_at: 1,
+        };
+        crate::installer::write_recovery_marker(&paths.staging_dir().join(".recovery"), &recovery)
+            .unwrap();
+        let id = "740-recovery-lock";
+        let mut task = Task::new(id, 740, "Recovery lock", TaskKind::Install, target, 1);
+        task.staging_dir = staged;
+        task.log_path = paths.logs_dir().join(format!("{id}.log"));
+        std::fs::create_dir_all(paths.logs_dir()).unwrap();
+        let script_dir = paths.logs_dir().join(format!("script-{id}"));
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let locked_file = script_dir.join("job.cfg");
+        std::fs::write(&locked_file, b"locked").unwrap();
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_file)
+            .unwrap();
+        state.queue.enqueue(task).unwrap();
+        let now = now_seconds();
+        state.queue.start_next(now).unwrap();
+        state
+            .queue
+            .transition(id, TaskStatus::Downloading, now)
+            .unwrap();
+        state
+            .queue
+            .transition(id, TaskStatus::Interrupted, now)
+            .unwrap();
+        state.pending_recoveries.push(recovery);
+        let (events, _receiver) = mpsc::channel();
+        state
+            .start(
+                Command::Recover {
+                    id: id.into(),
+                    action: RecoveryAction::DiscardStaging,
+                },
+                &events,
+            )
+            .unwrap();
+        assert!(state.pending_recoveries.is_empty());
+        assert_eq!(state.queue.tasks()[0].status, TaskStatus::Stopped);
+        assert!(script_dir.exists());
+        drop(_lock);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_commit_failure_leaves_in_memory_settings_unchanged() {
+        let root = std::env::temp_dir().join(format!(
+            "steamserver-settings-rollback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = DataPaths::from_root(&root);
+        let mut state = AppState::initialize(paths.clone()).expect("initialize app state");
+        let before = state.settings.clone();
+        let mut candidate = before.clone();
+        candidate.servers_root = Some(root.join("new-servers"));
+        let _ = std::fs::remove_file(paths.settings_file());
+        std::fs::create_dir_all(paths.settings_file()).unwrap();
+        assert!(state.commit_settings(candidate).is_err());
+        assert_eq!(state.settings, before);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn future_settings_schema_is_preserved_and_saving_is_disabled() {
+        let root = std::env::temp_dir().join(format!(
+            "steamserver-settings-readonly-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = DataPaths::from_root(&root);
+        std::fs::create_dir_all(paths.data_dir()).unwrap();
+        let original = br#"{"schemaVersion":99,"futureField":true}"#;
+        std::fs::write(paths.settings_file(), original).unwrap();
+        let mut state = AppState::initialize(paths.clone()).expect("initialize app state");
+        assert!(state.settings_read_only);
+        assert!(state.settings.setup_complete);
+        let mut candidate = state.settings.clone();
+        candidate.proxy_url = Some("http://127.0.0.1:7890".into());
+        assert!(state.commit_settings(candidate).is_err());
+        assert_eq!(std::fs::read(paths.settings_file()).unwrap(), original);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_settings_warning_keeps_recovery_path_in_app_state() {
+        let root = std::env::temp_dir().join(format!(
+            "steamserver-settings-warning-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths = DataPaths::from_root(&root);
+        std::fs::create_dir_all(paths.data_dir()).unwrap();
+        std::fs::write(paths.settings_file(), b"not json").unwrap();
+        let state = AppState::initialize(paths).expect("initialize app state");
+        assert!(state.settings_warning.is_some());
+        assert!(state
+            .settings_recovery_path
+            .as_ref()
+            .is_some_and(|path| path.is_file()));
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn terminal_update_sessions_produce_localized_feedback() {
+        let i18n = I18n::new("en-US");
+        let base = crate::updater::UpdateSession {
+            schema_version: 1,
+            session_id: "session".into(),
+            phase: crate::updater::UpdatePhase::Failed,
+            from_version: "v0.1.5".into(),
+            to_version: "v0.2.0".into(),
+            old_exe: PathBuf::from(r"C:\app\old.exe"),
+            new_exe: PathBuf::from(r"C:\app\new.exe"),
+            backup_exe: PathBuf::from(r"C:\app\backup.exe"),
+            ready_marker: PathBuf::from(r"C:\app\ready"),
+            expected_sha256: "a".repeat(64),
+            old_exe_sha256: None,
+            backup_sha256: None,
+            started_at: "start".into(),
+            updated_at: "end".into(),
+            failure_reason: Some("health check failed".into()),
+            result_reported: false,
+        };
+        let (title, message) = update_session_feedback(&i18n, &base).unwrap();
+        assert!(title.contains("failed"));
+        assert!(message.contains("health check failed"));
+
+        let mut rolled_back = base.clone();
+        rolled_back.phase = crate::updater::UpdatePhase::RolledBack;
+        let (_, message) = update_session_feedback(&i18n, &rolled_back).unwrap();
+        assert!(message.contains("v0.1.5"));
+        assert!(message.contains("health check failed"));
+
+        let mut completed = base;
+        completed.phase = crate::updater::UpdatePhase::Completed;
+        let (_, message) = update_session_feedback(&i18n, &completed).unwrap();
+        assert!(message.contains("v0.2.0"));
+    }
+
+    #[test]
+    fn production_app_source_has_no_hardcoded_chinese_ui_strings() {
+        let source = include_str!("app.rs");
+        let production = source
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("production app source");
+        let code = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pattern = regex::Regex::new(r#""[^"\r\n]*\p{Han}[^"\r\n]*""#).unwrap();
+        let matches = pattern
+            .find_iter(&code)
+            .map(|matched| matched.as_str())
+            .collect::<Vec<_>>();
+        assert!(matches.is_empty(), "hardcoded Chinese strings: {matches:?}");
+    }
+
+    #[test]
+    fn managed_mode_ignores_a_stale_manual_steamcmd_path() {
+        let i18n = I18n::new("en-US");
+        let settings = Settings {
+            steamcmd_source: SteamCmdSource::Managed,
+            steamcmd_path: Some(PathBuf::from(r"Z:\removed\steamcmd.exe")),
+            ..Settings::default()
+        };
+        assert!(validate_manual_steamcmd(&settings, &i18n).is_ok());
+        let manual = Settings {
+            steamcmd_source: SteamCmdSource::Manual,
+            ..settings
+        };
+        assert!(validate_manual_steamcmd(&manual, &i18n).is_err());
+    }
+
+    #[test]
+    fn account_tasks_are_not_offered_for_retry_without_one_time_credentials() {
+        let mut task = Task::new(
+            "account-retry",
+            740,
+            "Account task",
+            TaskKind::Install,
+            PathBuf::from(r"D:\servers\account-retry"),
+            1,
+        );
+        task.status = TaskStatus::Failed;
+        assert!(task_is_retryable(&task, None));
+        task.options.anonymous = false;
+        assert!(!task_is_retryable(&task, None));
     }
 }

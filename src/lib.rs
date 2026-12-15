@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod config;
 pub mod credentials;
 pub mod diagnostics;
+pub mod fsutil;
 pub mod i18n;
 pub mod installer;
 pub mod logging;

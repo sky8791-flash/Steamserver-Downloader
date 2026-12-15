@@ -23,9 +23,9 @@ mod imp {
         DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadCursorW, LoadImageW,
         PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
         SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW, GWLP_USERDATA,
-        HWND_MESSAGE, IDC_ARROW, IMAGE_ICON, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        IDC_ARROW, IMAGE_ICON, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSMICON, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
+        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
     const TRAY_ID: u32 = 1;
@@ -193,6 +193,10 @@ mod imp {
                 taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             });
             let context_ptr = Box::into_raw(context);
+            // A message-only window is removed from the normal window tree and
+            // therefore never receives the TaskbarCreated broadcast after
+            // Explorer restarts. Keep a top-level window hidden with no style
+            // and no parent so the tray icon can re-register correctly.
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
@@ -202,7 +206,7 @@ mod imp {
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 module,
                 context_ptr.cast(),
