@@ -74,7 +74,16 @@
   `cargo build --locked --offline --release` 成功。
 - 真实运行（隔离目录首启）：`data/catalog/catalog.json` 出现推荐源且 `enabled=false`、
   `lastFetchedAt=null`；`data/settings.json` 的 `catalogRecommendedSeeded=true`。
-  推送后在真实窗口点“启用”，推荐源自动拉取并落盘 10 条（见下）。
+  自动检查开启但源停用 → 不发起任何请求（`lastFetchedAt` 仍为 null）。
+- 真实 https 拉取（推送后，用 release EXE 在隔离目录、设置页代理 `127.0.0.1:7897`）：
+  `https://raw.githubusercontent.com/sky8791-flash/Steamserver-Downloader/main/catalog/community-servers.json`
+  返回 200 / 10 条；应用把源改为启用后启动，`remote` 落盘 10 条、`etag` 写入、
+  `lastError` 清空、`lastFetchedAt` 更新，全部 `windowsVerified=false`。再次启动后
+  `lastFetchedAt` 更新而 `remote` 仍为 10 条、ETag 不变（与 304 复用快照的路径一致；
+  该次运行没有单独记录响应状态码）。
+  手工清空 `sources`/`remote` 模拟删除后再启动，源没有被加回（`catalogRecommendedSeeded=true`）。
+- 未做真机验证的只有“在窗口里点启用后立即拉取”这一条 UI 点击路径；它调用的
+  `spawn_source_fetch` 与添加源 / 刷新 / 启动自动检查是同一函数，后三条已实测。
 
 ## 2026-12-12 回写
 
