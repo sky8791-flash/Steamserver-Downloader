@@ -35,6 +35,30 @@
   `cargo test`（205 单元 + 2 集成）与 Release 构建全部通过；真实 https 清单
   （httpbin base64 托管的本项目 schema）实测启动自动拉取成功并落盘，真机窗口截图确认
   中英文设置页目录源区无重叠、下载页远程条目徽标显示正确。
+- 2026-12-16（推荐目录源自动生成）：新增 `scripts/update-catalog-manifest.py` 与
+  `.github/workflows/catalog-manifest.yml`，每天从 `catalog/curated-servers.json`、
+  `WindowsGSM/SteamAppInfo`、`LinuxGSM` 重建 `catalog/community-servers.json` 并提交，
+  生成结果 438 条；Python 6 个用例与 `build.ps1 -Test`（208 单元 + 2 集成）通过。
+
+## 2026-12-16 推荐目录源自动生成（GitHub Action）
+
+- 新增 `scripts/update-catalog-manifest.py`（仅标准库）：按顺序合并
+  `catalog/curated-servers.json`（人工精选 10 条）→ `WindowsGSM/SteamAppInfo` 的
+  `apps.json`（449 条，丢弃名称含 Beta / Test 的 23 条）→ `LinuxGSM` 的
+  `lgsm/config-default/config-lgsm/*/_default.cfg`（113 个配置、100 个唯一 appid，
+  取 `appid` 与 `gamename`），按 App ID 去重并剔除内置 `SEEDS` 的 47 条，输出
+  `catalog/community-servers.json`：438 条 / 38180 字节（上限 2000 条 / 1 MiB）。
+- 新增 `.github/workflows/catalog-manifest.yml`：每天 `17 3 * * *`（UTC）与
+  `workflow_dispatch` 运行转换脚本，`git diff` 有变化才由 `github-actions[bot]` 提交并推送
+  （`permissions: contents: write`）；脚本 `--check` 可在本地判断清单是否过期。
+- 原 10 条人工精选移到 `catalog/curated-servers.json`；推荐源 URL 不变，仍是
+  `catalog/community-servers.json`，`RECOMMENDED_SOURCE_URL` 与测试无需改动。
+- 验证：`python scripts/test_update_catalog_manifest.py` 6 个用例通过；
+  `build.ps1 -Test` 208 单元 + 2 集成通过（含推荐源清单 `include_str!` 解析与
+  “不与内置重复”断言）；本机用 PowerShell 下载的 `apps.json` 与 LinuxGSM tarball 经
+  `--windowsgsm-file` / `--linuxgsm-file` 实跑生成 438 条，`--check` 返回已是最新。
+- 未验证：Actions 上的定时触发与推送（推送后在 Actions 页手动触发一次确认）；
+  本机 Python 直连 `raw.githubusercontent.com` 被重置，故本地用下载后的文件实跑。
 
 ## 2026-12-16 远程目录源（v0.1.7）
 

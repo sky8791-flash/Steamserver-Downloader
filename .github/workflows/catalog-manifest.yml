@@ -1,0 +1,43 @@
+name: catalog-manifest
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: catalog-manifest
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Converter tests
+        run: python scripts/test_update_catalog_manifest.py
+
+      - name: Regenerate catalog manifest
+        run: python scripts/update-catalog-manifest.py
+
+      - name: Commit manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalog/community-servers.json
+          if git diff --cached --quiet; then
+            echo "catalog manifest unchanged"
+            exit 0
+          fi
+          git commit -m "chore: refresh catalog manifest"
+          git push

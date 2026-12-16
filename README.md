@@ -151,6 +151,13 @@ Get-Content "$($zip.FullName).sha256"
 [`catalog/community-servers.json`](https://raw.githubusercontent.com/sky8791-flash/Steamserver-Downloader/main/catalog/community-servers.json)。
 是否启用由用户决定：启用时才会拉取；删除后不会再被加回。同一 URL 不能重复添加。
 
+该清单由 `.github/workflows/catalog-manifest.yml` 每天自动重建并提交：
+`catalog/curated-servers.json` 的人工精选条目 + `WindowsGSM/SteamAppInfo` 的
+`apps.json`（丢弃名称含 Beta / Test 的服务端）+ `LinuxGSM` 的
+`lgsm/config-default/config-lgsm/*/_default.cfg`（`appid` / `gamename`），并剔除与内置
+47 条重复的 App ID。生成脚本是 `scripts/update-catalog-manifest.py`，也可在 Actions
+页手动触发 `catalog-manifest`。
+
 ## 工作方式
 
 一次下载任务会依次经过以下阶段：
