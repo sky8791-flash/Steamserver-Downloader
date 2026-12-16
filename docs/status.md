@@ -57,8 +57,13 @@
   `build.ps1 -Test` 208 单元 + 2 集成通过（含推荐源清单 `include_str!` 解析与
   “不与内置重复”断言）；本机用 PowerShell 下载的 `apps.json` 与 LinuxGSM tarball 经
   `--windowsgsm-file` / `--linuxgsm-file` 实跑生成 438 条，`--check` 返回已是最新。
-- 未验证：Actions 上的定时触发与推送（推送后在 Actions 页手动触发一次确认）；
-  本机 Python 直连 `raw.githubusercontent.com` 被重置，故本地用下载后的文件实跑。
+- 推送后手动触发 `catalog-manifest` 两次均成功（最近一次 run 49791078327，6s；
+  Converter tests / Regenerate catalog manifest / Commit manifest 全通过），
+  Actions 实时抓取结果与本地一致（`builtin=47 curated=10 windowsgsm=407/449
+  linuxgsm=21/100 total=438 bytes=38180`），无变化时不产生提交；
+  `raw.githubusercontent.com` 的推荐源 URL 返回 200 / 38180 字节 / 438 条。
+- 未验证：定时 `cron` 触发（首次定时为下一个 UTC 03:17）；本机 Python 直连
+  `raw.githubusercontent.com` 被重置，本地用 PowerShell 下载的文件实跑。
 
 ## 2026-12-16 远程目录源（v0.1.7）
 
