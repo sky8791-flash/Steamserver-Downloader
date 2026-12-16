@@ -106,6 +106,7 @@ Get-Content "$($zip.FullName).sha256"
 | 类别 | 能力 |
 | --- | --- |
 | 服务端目录 | 内置 47 条离线精选服务端；支持中英文名称、缩写和 App ID 搜索；支持全部、精选、收藏和游戏类型筛选；支持自定义条目 |
+| 目录源（扩展） | 在设置页添加 `https://` 清单 URL，从社区维护的服务器仓库补充服务端条目；内置一个默认停用的推荐源（本仓库 `catalog/community-servers.json`），由用户决定是否启用；支持添加、刷新、全部刷新、启用/停用、删除和启动时自动检查；拉取失败保留上次成功快照 |
 | 版本信息 | 显示公共分支最新 build id、本地已安装 build id 和 Windows 下载体积提示；元数据与版本信息使用本地缓存 |
 | 下载队列 | 单任务 FIFO 队列、整体暂停、停止、失败重试、重复 App ID 防护、进度与速度显示、任务错误状态 |
 | SteamCMD | 自动下载官方 SteamCMD ZIP，或使用已有 `steamcmd.exe`；支持匿名登录、Steam 账号、Beta 分支和 Steam Guard |
@@ -116,6 +117,39 @@ Get-Content "$($zip.FullName).sha256"
 | 桌面体验 | 下载、任务、设置三页布局；中英文切换；窗口尺寸、最大化、上次页面和上次服务端持久化；原生 Windows 托盘 |
 | 程序更新 | 支持稳定版和预览版通道；查询 GitHub Release，流式下载并校验 SHA-256；更新助手支持健康检查和失败回滚 |
 | 网络设置 | 可配置 HTTP/HTTPS 代理，用于版本元数据、SteamCMD 引导包和程序更新请求，并可在设置页测试连接 |
+
+### 目录源清单格式
+
+目录源是用户自行添加的 JSON 清单，只提供元数据，不执行任何第三方代码。程序只读取
+`appId`、`name`、`displayName`、`aliases`、`categories`、`loginHint`、`notes` 字段；
+`windowsVerified`、`verifiedAt`、`source`、`custom`、`protectedPaths` 等字段一律忽略，
+远程条目统一视为“未验证”。单份清单最多 2000 条、1 MiB，清单内 `appId` 重复或字段非法时整份拒绝。
+
+```json
+{
+  "schemaVersion": 1,
+  "name": "示例社区服务端仓库",
+  "entries": [
+    {
+      "appId": 999001,
+      "name": "Example Dedicated Server",
+      "displayName": "示例专用服务器",
+      "aliases": ["example"],
+      "categories": ["射击"],
+      "loginHint": "anonymous",
+      "notes": "可选说明"
+    }
+  ]
+}
+```
+
+冲突优先级：用户自定义条目 > 内置精选 > 远程目录源；远程条目只补充内置精选没有的 App ID，
+多个目录源出现同一 App ID 时按源列表顺序先添加者优先。停用源会立即隐藏其条目但保留快照，
+重新启用即恢复，无需重新拉取。
+
+首次启动会在“目录源”列表里预置一个**默认停用**的推荐源，指向本仓库维护的
+[`catalog/community-servers.json`](https://raw.githubusercontent.com/sky8791-flash/Steamserver-Downloader/main/catalog/community-servers.json)。
+是否启用由用户决定：启用时才会拉取；删除后不会再被加回。同一 URL 不能重复添加。
 
 ## 工作方式
 
@@ -155,7 +189,7 @@ data/
 ├─ settings.json          设置、收藏、窗口与界面状态
 ├─ tasks.json             任务队列与恢复状态
 ├─ credentials.bin        可选，Windows DPAPI 加密凭据
-├─ catalog/               服务端目录与元数据缓存
+├─ catalog/               服务端目录（内置精选、远程条目、自定义条目、目录源）与元数据缓存
 ├─ locales/               外部语言包
 ├─ logs/                  应用日志与任务日志
 ├─ servers/               默认服务端目录与暂存区

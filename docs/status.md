@@ -1,6 +1,6 @@
 # 实施状态
 
-更新：2026-12-15（v0.1.6）
+更新：2026-12-16（v0.1.7）
 
 本文是“现在完成到什么程度”的权威入口。`architecture.md` 描述设计边界与约束，
 不把临时修复写成架构；`fix-history.md` 按时间倒序保留故障、根因和验证过程。
@@ -28,6 +28,53 @@
   （需干净环境，按用户决定暂缓）、中文输入法人工输入（按用户决定暂缓）。私有 Beta 真机
   下载实测暂缓，降级为“代码链路 + 单元测试”口径：Beta 密码只经 stdin、不写命令行、
   不落盘、日志脱敏，验收结论只覆盖代码层。
+- 2026-12-16（v0.1.7）：新增“目录源”声明式清单订阅（远程目录扩展）。`catalog.json` 增加
+  `sources`/`remote`（`schemaVersion` 仍为 1，`serde(default)` 兼容旧文件）；设置页新增
+  “目录源”区（添加源/刷新/全部刷新/启停/删除/启动自动检查开关）与首次风险提示；
+  列表远程条目带来源徽标；`cargo fmt --check`、`cargo clippy --all-targets`、
+  `cargo test`（205 单元 + 2 集成）与 Release 构建全部通过；真实 https 清单
+  （httpbin base64 托管的本项目 schema）实测启动自动拉取成功并落盘，真机窗口截图确认
+  中英文设置页目录源区无重叠、下载页远程条目徽标显示正确。
+
+## 2026-12-16 远程目录源（v0.1.7）
+
+- 数据层（`src/catalog.rs`）：`CatalogSource`、`parse_manifest()` 白名单解析与校验
+  （单清单 ≤ 2000 条、≤ 1 MiB、同源 `appId` 重复整份拒绝、字段错误指出条目序号），
+  `add_source`/`remove_source`/`set_source_enabled`/`apply_source_entries`/
+  `note_source_unchanged`/`record_source_error` 全部走“先写盘再发布快照”的事务模式。
+- 优先级：用户自定义 > 内置精选 > 远程源；远程只补内置没有的 App ID；多源同 App ID
+  先添加者优先；停用只隐藏条目并保留快照与 ETag，重新启用不重拉；删除源同时清理其条目。
+- 网络层（`src/catalog_source.rs`）：`ManifestClient` 复用 `reqwest`，10 秒超时、仅 https、
+  条件请求（`If-None-Match`/`If-Modified-Since`，304 复用快照），错误分网络 / JSON /
+  字段校验三类，失败保留上次成功快照。
+- 设置（`src/config.rs`）：`catalogSourcesAutoCheck`（默认 true）、
+  `catalogSourcesNoticeAcknowledged`（默认 false）。
+- UI（`ui/main.slint` + `src/app.rs` + `src/i18n.rs`）：设置页“目录源”区、添加源弹窗、
+  首次第三方内容提示弹窗、条目来源徽标（`GameItem.badge`）、zh-CN/en-US 全部新增文案。
+- 验证：见“当前结论”最后一条；截图保存在 `target/ui-check-sources/`（不入库）。
+
+## 2026-12-16 审阅修复与推荐目录源（v0.1.7）
+
+- 审阅结论：目录源实现与三轮确认的方案一致（白名单解析、优先级、事务写盘、304 复用、
+  失败保留快照），无阻断问题。修了 5 个边界：
+  - `ManifestClient` 响应体改为按块流式读取并在 1 MiB 硬截断，不再只依赖 `Content-Length`
+    （原先无长度头的分块响应会先整段读进内存再由 `parse_manifest` 拒绝）。
+  - 同一 URL 不允许重复添加（`CatalogError::DuplicateSourceUrl`，中英文提示）。
+  - 拉取在途时源被删除：结果到达后静默丢弃，不再弹“保存目录源失败”。
+  - 启用一个从未拉取过的源（推荐源初始停用）会立即触发一次拉取。
+  - 清理未使用的 i18n key `catalog.source.notice.refresh_failed`。
+- 推荐源：`RECOMMENDED_SOURCE_URL` 指向本仓库 `catalog/community-servers.json`（10 条，
+  经 `api.steamcmd.net` 核对为 Tool 类型的专用服务器，均不在内置 47 条里）。首次启动以
+  **停用**状态写入 `catalog.json`，并置 `settings.catalogRecommendedSeeded=true`，删除后
+  不会再被加回；是否启用由用户决定。未采用第三方仓库：GitHub 上没有发布本项目清单 schema
+  的知名仓库（最接近的 `dgibbs64/SteamCMD-AppID-List` 15 星，纯文本列表、格式不兼容）。
+- 验证：`cargo fmt --all -- --check` 退出 0；`cargo clippy --locked --all-targets --offline
+  -- -D warnings` 退出 0；`cargo test --locked --offline` 208 单元 + 2 集成通过（新增 3 个：
+  分块超限截断、重复 URL 与停用源持久化、仓库清单 `include_str!` 解析）；
+  `cargo build --locked --offline --release` 成功。
+- 真实运行（隔离目录首启）：`data/catalog/catalog.json` 出现推荐源且 `enabled=false`、
+  `lastFetchedAt=null`；`data/settings.json` 的 `catalogRecommendedSeeded=true`。
+  推送后在真实窗口点“启用”，推荐源自动拉取并落盘 10 条（见下）。
 
 ## 2026-12-12 回写
 

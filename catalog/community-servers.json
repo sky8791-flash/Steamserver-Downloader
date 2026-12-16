@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "name": "Steamserver 社区目录",
+  "entries": [
+    {
+      "appId": 222840,
+      "name": "Left 4 Dead Dedicated Server",
+      "displayName": "求生之路 专用服务器",
+      "aliases": ["l4d", "left 4 dead"],
+      "categories": ["射击", "合作"],
+      "loginHint": "anonymous",
+      "notes": "初代《求生之路》专用服务器。"
+    },
+    {
+      "appId": 232290,
+      "name": "Day of Defeat: Source Dedicated Server",
+      "displayName": "胜利之日：起源 专用服务器",
+      "aliases": ["dod:s", "dods"],
+      "categories": ["射击"],
+      "loginHint": "anonymous"
+    },
+    {
+      "appId": 244310,
+      "name": "Source SDK Base 2013 Dedicated Server",
+      "displayName": "Source 2013 专用服务器基座",
+      "aliases": ["source sdk 2013", "sdk 2013"],
+      "categories": ["射击"],
+      "loginHint": "anonymous",
+      "notes": "基于 Source 2013 的模组专用服务器运行时。"
+    },
+    {
+      "appId": 212542,
+      "name": "Red Orchestra 2 - Dedicated Server",
+      "displayName": "红色管弦乐队 2 专用服务器",
+      "aliases": ["red orchestra 2", "ro2"],
+      "categories": ["射击", "军事"],
+      "loginHint": "anonymous"
+    },
+    {
+      "appId": 582400,
+      "name": "Alien Swarm: Reactive Drop Dedicated Server",
+      "displayName": "异形丛生：反应空降 专用服务器",
+      "aliases": ["as:rd", "reactive drop"],
+      "categories": ["射击", "合作"],
+      "loginHint": "anonymous"
+    },
+    {
+      "appId": 629800,
+      "name": "MORDHAU Dedicated Server",
+      "displayName": "雷霆一击 专用服务器",
+      "aliases": ["mordhau"],
+      "categories": ["军事"],
+      "loginHint": "anonymous"
+    },
+    {
+      "appId": 2278520,
+      "name": "Enshrouded Dedicated Server",
+      "displayName": "雾锁王国 专用服务器",
+      "aliases": ["enshrouded"],
+      "categories": ["生存", "合作"],
+      "loginHint": "anonymous"
+    },
+    {
+      "appId": 302200,
+      "name": "Miscreated Dedicated Server",
+      "displayName": "Miscreated 专用服务器",
+      "aliases": ["miscreated"],
+      "categories": ["生存"],
+      "loginHint": "anonymous"
+    },
+    {
+      "appId": 405100,
+      "name": "Hurtworld Dedicated Server",
+      "displayName": "Hurtworld 专用服务器",
+      "aliases": ["hurtworld"],
+      "categories": ["生存"],
+      "loginHint": "anonymous"
+    },
+    {
+      "appId": 739590,
+      "name": "Eco Server",
+      "displayName": "Eco 服务器",
+      "aliases": ["eco"],
+      "categories": ["生存", "建造"],
+      "loginHint": "anonymous"
+    }
+  ]
+}

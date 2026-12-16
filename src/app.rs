@@ -14,7 +14,11 @@ use anyhow::{bail, Context, Result};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use tokio::runtime::Runtime;
 
-use crate::catalog::{Catalog, CatalogEntry, LoginHint};
+use crate::catalog::{
+    Catalog, CatalogEntry, CatalogError, CatalogSource, LoginHint, SourceError, SourceErrorKind,
+    RECOMMENDED_SOURCE_URL,
+};
+use crate::catalog_source::{ManifestClient, ManifestOutcome};
 use crate::config::{
     load_settings, save_settings, validate_proxy_url, DataPaths, Settings, SteamCmdSource, Theme,
     UpdateChannel,
@@ -75,6 +79,21 @@ enum Command {
         force: bool,
     },
     ClearCatalogCache,
+    AddCatalogSource {
+        url: String,
+        name: String,
+    },
+    RefreshCatalogSource {
+        id: String,
+    },
+    RefreshAllCatalogSources,
+    RemoveCatalogSource {
+        id: String,
+    },
+    SetCatalogSourceEnabled {
+        id: String,
+        enabled: bool,
+    },
     TestProxy,
     ExportDiagnostics,
     /// `download` also fetches and verifies the release asset, preparing the
@@ -121,6 +140,11 @@ enum BackendEvent {
         fetched: usize,
         failed: usize,
     },
+    /// One catalog source finished its fetch attempt.
+    CatalogSourceUpdated {
+        id: String,
+        outcome: std::result::Result<SourceUpdate, SourceError>,
+    },
     Updates(String),
     UpdateStatus(String),
     UpdateProgress {
@@ -156,6 +180,16 @@ struct Selection {
     install_dir: PathBuf,
 }
 
+/// One successful fetch attempt for a catalog source. `entries == None` means
+/// the server answered 304 Not Modified and the stored snapshot stays current.
+#[derive(Debug, Clone)]
+struct SourceUpdate {
+    entries: Option<Vec<CatalogEntry>>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    fetched_at: u64,
+}
+
 struct AppState {
     paths: DataPaths,
     settings: Settings,
@@ -188,6 +222,8 @@ struct AppState {
     /// A download-and-verify pass is already running. Clicking the button again
     /// must not start a second download or write a second update session.
     update_check_in_flight: bool,
+    /// URL and name of a source waiting for the one-time third-party notice.
+    pending_source_add: Option<(String, String)>,
 }
 
 /// Load journals that still need an operator decision. A terminal journal is
@@ -294,7 +330,7 @@ impl AppState {
             // file this build deliberately refuses to modify.
             settings.setup_complete = true;
         }
-        Ok(Self {
+        let mut state = Self {
             paths,
             settings,
             i18n,
@@ -316,7 +352,38 @@ impl AppState {
             staged_update: None,
             pending_update_after_tasks: false,
             update_check_in_flight: false,
-        })
+            pending_source_add: None,
+        };
+        state.offer_recommended_source();
+        Ok(state)
+    }
+
+    /// Put the recommended community catalog in the source list once, disabled,
+    /// so enabling it stays the operator's decision. `catalog_recommended_seeded`
+    /// keeps a deleted source from coming back on the next launch.
+    fn offer_recommended_source(&mut self) {
+        if self.settings.catalog_recommended_seeded {
+            return;
+        }
+        let path = self.paths.catalog_file();
+        let already_listed = self
+            .catalog
+            .sources()
+            .iter()
+            .any(|source| source.url == RECOMMENDED_SOURCE_URL);
+        if !already_listed {
+            let name = self.i18n.t("catalog.source.recommended_name").to_string();
+            if let Err(error) = self
+                .catalog
+                .add_source(RECOMMENDED_SOURCE_URL, &name, false, &path)
+            {
+                tracing::warn!(%error, "failed to offer the recommended catalog source");
+            }
+        }
+        self.settings.catalog_recommended_seeded = true;
+        if let Err(error) = self.persist_settings() {
+            tracing::warn!(%error, "failed to persist the recommended source marker");
+        }
     }
 
     /// A task whose target still has an unfinished journal must not be retried
@@ -714,6 +781,132 @@ impl AppState {
                     ),
                     error: false,
                 });
+            }
+            Command::AddCatalogSource { url, name } => {
+                let path = self.paths.catalog_file();
+                match self.catalog.add_source(&url, &name, true, &path) {
+                    Ok(source) => {
+                        self.touch();
+                        let _ = tx.send(BackendEvent::Notice {
+                            message: self.i18n.format(
+                                "catalog.source.notice.added",
+                                &[("name", source.display_name())],
+                            ),
+                            error: false,
+                        });
+                        let proxy_url = self.settings.normalized_proxy_url();
+                        spawn_source_fetch(source, proxy_url, tx.clone());
+                    }
+                    Err(CatalogError::DuplicateSourceUrl(_)) => {
+                        let _ = tx.send(BackendEvent::Notice {
+                            message: self
+                                .i18n
+                                .t("catalog.source.notice.duplicate_url")
+                                .to_string(),
+                            error: true,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(BackendEvent::Notice {
+                            message: self.i18n.format(
+                                "catalog.source.notice.save_failed",
+                                &[("detail", &error.to_string())],
+                            ),
+                            error: true,
+                        });
+                    }
+                }
+            }
+            Command::RefreshCatalogSource { id } => {
+                let Some(source) = self.catalog.source_by_id(&id).cloned() else {
+                    let _ = tx.send(BackendEvent::Notice {
+                        message: format!("catalog source {id} was not found"),
+                        error: true,
+                    });
+                    return Ok(());
+                };
+                let proxy_url = self.settings.normalized_proxy_url();
+                spawn_source_fetch(source, proxy_url, tx.clone());
+            }
+            Command::RefreshAllCatalogSources => {
+                let proxy_url = self.settings.normalized_proxy_url();
+                for source in self
+                    .catalog
+                    .sources()
+                    .iter()
+                    .filter(|source| source.enabled)
+                {
+                    spawn_source_fetch(source.clone(), proxy_url.clone(), tx.clone());
+                }
+            }
+            Command::RemoveCatalogSource { id } => {
+                let path = self.paths.catalog_file();
+                let name = self
+                    .catalog
+                    .source_by_id(&id)
+                    .map(|source| source.display_name().to_owned())
+                    .unwrap_or_else(|| id.clone());
+                match self.catalog.remove_source(&id, &path) {
+                    Ok(()) => {
+                        self.touch();
+                        let _ = tx.send(BackendEvent::Notice {
+                            message: self
+                                .i18n
+                                .format("catalog.source.notice.removed", &[("name", &name)]),
+                            error: false,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = tx.send(BackendEvent::Notice {
+                            message: self.i18n.format(
+                                "catalog.source.notice.save_failed",
+                                &[("detail", &error.to_string())],
+                            ),
+                            error: true,
+                        });
+                    }
+                }
+            }
+            Command::SetCatalogSourceEnabled { id, enabled } => {
+                let path = self.paths.catalog_file();
+                let source = self.catalog.source_by_id(&id).cloned();
+                let name = source
+                    .as_ref()
+                    .map(|source| source.display_name().to_owned())
+                    .unwrap_or_else(|| id.clone());
+                match self.catalog.set_source_enabled(&id, enabled, &path) {
+                    Ok(()) => {
+                        self.touch();
+                        let key = if enabled {
+                            "catalog.source.notice.enabled"
+                        } else {
+                            "catalog.source.notice.disabled"
+                        };
+                        let _ = tx.send(BackendEvent::Notice {
+                            message: self.i18n.format(key, &[("name", &name)]),
+                            error: false,
+                        });
+                        // Enabling a source that was never fetched (the
+                        // recommended one starts disabled) pulls it once;
+                        // otherwise re-enabling only reveals the stored snapshot.
+                        if let Some(mut source) = source {
+                            if enabled && source.last_fetched_at.is_none() {
+                                source.enabled = true;
+                                let proxy_url = self.settings.normalized_proxy_url();
+                                spawn_source_fetch(source, proxy_url, tx.clone());
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(BackendEvent::Notice {
+                            message: self.i18n.format(
+                                "catalog.source.notice.save_failed",
+                                &[("detail", &error.to_string())],
+                            ),
+                            error: true,
+                        });
+                    }
+                }
             }
             Command::TestProxy => {
                 let proxy_url = self.settings.normalized_proxy_url();
@@ -1132,6 +1325,7 @@ fn game_model(
             },
             featured: !entry.custom,
             favorite: settings.favorites.contains(&entry.app_id),
+            badge: catalog.entry_source_label(entry).unwrap_or_default().into(),
         })
         .collect();
     let model: VecModel<GameItem> = VecModel::from(rows);
@@ -1170,6 +1364,103 @@ fn filter_catalog_entries<'a>(
         // "no genre".
         .filter(|entry| genre.is_empty() || entry.genres().any(|value| value == genre))
         .collect()
+}
+
+async fn fetch_source_update(
+    client: &ManifestClient,
+    source: &CatalogSource,
+) -> std::result::Result<SourceUpdate, SourceError> {
+    let outcome = client
+        .fetch(
+            &source.id,
+            &source.url,
+            source.etag.as_deref(),
+            source.last_modified.as_deref(),
+        )
+        .await?;
+    Ok(match outcome {
+        ManifestOutcome::Modified {
+            entries,
+            etag,
+            last_modified,
+        } => SourceUpdate {
+            entries: Some(entries),
+            etag,
+            last_modified,
+            fetched_at: now_seconds(),
+        },
+        ManifestOutcome::NotModified => SourceUpdate {
+            entries: None,
+            etag: None,
+            last_modified: None,
+            fetched_at: now_seconds(),
+        },
+    })
+}
+
+fn spawn_source_fetch(
+    source: CatalogSource,
+    proxy_url: Option<String>,
+    tx: mpsc::Sender<BackendEvent>,
+) {
+    std::thread::spawn(move || {
+        let id = source.id.clone();
+        let outcome = match ManifestClient::with_proxy(proxy_url.as_deref()) {
+            Ok(client) => match Runtime::new() {
+                Ok(runtime) => runtime.block_on(fetch_source_update(&client, &source)),
+                Err(error) => Err(SourceError::new(
+                    SourceErrorKind::Network,
+                    format!("failed to create Tokio runtime: {error}"),
+                )),
+            },
+            Err(error) => Err(SourceError::new(
+                SourceErrorKind::Network,
+                error.to_string(),
+            )),
+        };
+        let _ = tx.send(BackendEvent::CatalogSourceUpdated { id, outcome });
+    });
+}
+
+fn catalog_source_model(state: &AppState) -> ModelRc<CatalogSourceItem> {
+    let rows: Vec<CatalogSourceItem> = state
+        .catalog
+        .sources()
+        .iter()
+        .map(|source| {
+            let status = if let Some(error) = &source.last_error {
+                state
+                    .i18n
+                    .format("catalog.source.status_error", &[("detail", error)])
+            } else if let Some(fetched_at) = source.last_fetched_at {
+                let when =
+                    format_build_time(Some(fetched_at as i64)).unwrap_or_else(|| "—".to_string());
+                state
+                    .i18n
+                    .format("catalog.source.last_refresh", &[("time", &when)])
+            } else {
+                state.i18n.t("catalog.source.never_refreshed").to_string()
+            };
+            let status = if source.enabled {
+                status
+            } else {
+                format!(
+                    "{} · {}",
+                    state.i18n.t("catalog.source.status_disabled"),
+                    status
+                )
+            };
+            CatalogSourceItem {
+                id: source.id.clone().into(),
+                name: source.display_name().to_owned().into(),
+                url: source.url.clone().into(),
+                status: status.into(),
+                enabled: source.enabled,
+            }
+        })
+        .collect();
+    let model: VecModel<CatalogSourceItem> = VecModel::from(rows);
+    ModelRc::new(model)
 }
 
 fn localized_text(i18n: &I18n) -> UiText {
@@ -1315,6 +1606,23 @@ fn localized_text(i18n: &I18n) -> UiText {
         quit_app: text("action.quit_app"),
         view_logs: text("action.view_logs"),
         no_logs: text("task.no_logs"),
+        cancel: text("action.cancel"),
+        catalog_sources: text("settings.catalog_sources"),
+        catalog_sources_hint: text("settings.catalog_sources_hint"),
+        catalog_sources_auto: text("settings.catalog_sources_auto"),
+        source_empty: text("catalog.source.empty"),
+        source_add: text("catalog.source.add"),
+        source_refresh: text("catalog.source.refresh"),
+        source_refresh_all: text("catalog.source.refresh_all"),
+        source_enable: text("catalog.source.enable"),
+        source_disable: text("catalog.source.disable"),
+        source_remove: text("catalog.source.remove"),
+        source_name_placeholder: text("catalog.source.name_placeholder"),
+        source_url_placeholder: text("catalog.source.url_placeholder"),
+        source_add_title: text("catalog.source.add_title"),
+        source_notice_title: text("catalog.source.notice_title"),
+        source_notice_body: text("catalog.source.notice_body"),
+        source_notice_confirm: text("catalog.source.notice_confirm"),
     }
 }
 
@@ -1599,7 +1907,11 @@ fn refresh(ui: &MainWindow, state: &AppState, log_lines: &[String], rendered_rev
                     .row_data(index)
                     .zip(games.row_data(index))
                     .is_some_and(|(old, new)| {
-                        old.app_id != new.app_id || old.version != new.version
+                        old.app_id != new.app_id
+                            || old.version != new.version
+                            || old.name != new.name
+                            || old.favorite != new.favorite
+                            || old.badge != new.badge
                     })
             });
             if changed {
@@ -1646,6 +1958,7 @@ fn refresh(ui: &MainWindow, state: &AppState, log_lines: &[String], rendered_rev
         // The version line under the selected title depends on cached builds, so
         // a finished lookup has to repaint it together with the list.
         update_version_labels(ui, state);
+        ui.set_catalog_sources(catalog_source_model(state));
         *rendered_revision = state.revision;
     }
     ui.set_queue_paused(state.queue.queue_paused());
@@ -1834,6 +2147,7 @@ fn sync_settings_controls(ui: &MainWindow, state: &AppState) {
         Theme::System => 0,
     });
     ui.set_auto_update(state.settings.auto_update);
+    ui.set_catalog_sources_auto(state.settings.catalog_sources_auto_check);
     ui.set_update_channel(match state.settings.update_channel {
         UpdateChannel::Preview => 1,
         UpdateChannel::Stable => 0,
@@ -1879,6 +2193,7 @@ fn sync_settings_controls(ui: &MainWindow, state: &AppState) {
 fn apply_settings_values(ui: &MainWindow, current: &Settings, i18n: &I18n) -> Result<Settings> {
     let mut settings = current.clone();
     settings.auto_update = ui.get_auto_update();
+    settings.catalog_sources_auto_check = ui.get_catalog_sources_auto();
     settings.update_channel = match ui.get_update_channel() {
         1 => UpdateChannel::Preview,
         _ => UpdateChannel::Stable,
@@ -2426,6 +2741,90 @@ pub fn run() -> Result<()> {
                             ui.set_notice(text.into());
                         } else if failed > 0 {
                             ui.set_notice(state.i18n.t("notice.versions_unavailable").into());
+                        }
+                        state.touch();
+                    }
+                    BackendEvent::CatalogSourceUpdated { id, outcome } => {
+                        let path = state.paths.catalog_file();
+                        let name = state
+                            .catalog
+                            .source_by_id(&id)
+                            .map(|source| source.display_name().to_owned())
+                            .unwrap_or_else(|| id.clone());
+                        match outcome {
+                            Ok(update) => {
+                                let modified = update.entries.is_some();
+                                let result = match update.entries {
+                                    Some(entries) => state.catalog.apply_source_entries(
+                                        &id,
+                                        entries,
+                                        update.etag,
+                                        update.last_modified,
+                                        update.fetched_at,
+                                        &path,
+                                    ),
+                                    None => state
+                                        .catalog
+                                        .note_source_unchanged(&id, update.fetched_at, &path)
+                                        .map(|_| 0),
+                                };
+                                match result {
+                                    Ok(count) => {
+                                        let text = if modified {
+                                            state.i18n.format(
+                                                "catalog.source.notice.refreshed",
+                                                &[
+                                                    ("name", &name),
+                                                    ("count", &count.to_string()),
+                                                ],
+                                            )
+                                        } else {
+                                            state.i18n.format(
+                                                "catalog.source.notice.unchanged",
+                                                &[("name", &name)],
+                                            )
+                                        };
+                                        ui.set_notice(text.into());
+                                    }
+                                    // The source was removed while its fetch was
+                                    // in flight; there is nothing left to update.
+                                    Err(CatalogError::SourceNotFound(_)) => {}
+                                    Err(error) => {
+                                        tracing::warn!(%error, "failed to store a catalog source update");
+                                        ui.set_notice(
+                                            state
+                                                .i18n
+                                                .format(
+                                                    "catalog.source.notice.save_failed",
+                                                    &[("detail", &error.to_string())],
+                                                )
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                if state.catalog.source_by_id(&id).is_none() {
+                                    state.touch();
+                                    continue;
+                                }
+                                let _ = state
+                                    .catalog
+                                    .record_source_error(&id, &error.detail, &path);
+                                let kind_key = match error.kind {
+                                    SourceErrorKind::Network => "catalog.source.error.network",
+                                    SourceErrorKind::Json => "catalog.source.error.json",
+                                    SourceErrorKind::Validation => {
+                                        "catalog.source.error.validation"
+                                    }
+                                };
+                                let base =
+                                    state.i18n.format(kind_key, &[("detail", &error.detail)]);
+                                let text = state
+                                    .i18n
+                                    .format("catalog.source.error.kept", &[("message", &base)]);
+                                ui.set_notice(text.into());
+                            }
                         }
                         state.touch();
                     }
@@ -3202,6 +3601,100 @@ pub fn run() -> Result<()> {
     ui.on_clear_catalog_cache(move || {
         let _ = tx.send(Command::ClearCatalogCache);
     });
+    let weak = ui.as_weak();
+    ui.on_open_add_source(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_add_source_url("".into());
+        ui.set_add_source_name("".into());
+        ui.set_add_source_open(true);
+    });
+    let state = state_arc.clone();
+    let weak = ui.as_weak();
+    let tx = command_tx.clone();
+    ui.on_confirm_add_source(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(mut state) = state.lock() else { return };
+        let url = ui.get_add_source_url().to_string();
+        let name = ui.get_add_source_name().to_string();
+        let url = url.trim().to_string();
+        if !crate::catalog::is_https_url(&url) {
+            ui.set_notice(state.i18n.t("catalog.source.notice.invalid_url").into());
+            return;
+        }
+        ui.set_add_source_open(false);
+        if state.settings.catalog_sources_notice_acknowledged {
+            let _ = tx.send(Command::AddCatalogSource { url, name });
+        } else {
+            state.pending_source_add = Some((url, name));
+            ui.set_source_notice_open(true);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_cancel_add_source(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_add_source_open(false);
+        }
+    });
+    let state = state_arc.clone();
+    let weak = ui.as_weak();
+    let tx = command_tx.clone();
+    ui.on_confirm_source_notice(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(mut state) = state.lock() else { return };
+        ui.set_source_notice_open(false);
+        if let Some((url, name)) = state.pending_source_add.take() {
+            let mut settings = state.settings.clone();
+            settings.catalog_sources_notice_acknowledged = true;
+            if let Err(error) = state.commit_settings(settings) {
+                tracing::warn!(%error, "failed to persist the catalog source notice acknowledgement");
+            }
+            let _ = tx.send(Command::AddCatalogSource { url, name });
+        }
+    });
+    let state = state_arc.clone();
+    let weak = ui.as_weak();
+    ui.on_cancel_source_notice(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_source_notice_open(false);
+        if let Ok(mut state) = state.lock() {
+            state.pending_source_add = None;
+        }
+    });
+    let state = state_arc.clone();
+    let tx = command_tx.clone();
+    ui.on_refresh_catalog_source(move |index| {
+        let Ok(state) = state.lock() else { return };
+        if let Some(source) = state.catalog.sources().get(index as usize) {
+            let _ = tx.send(Command::RefreshCatalogSource {
+                id: source.id.clone(),
+            });
+        }
+    });
+    let state = state_arc.clone();
+    let tx = command_tx.clone();
+    ui.on_toggle_catalog_source(move |index| {
+        let Ok(state) = state.lock() else { return };
+        if let Some(source) = state.catalog.sources().get(index as usize) {
+            let _ = tx.send(Command::SetCatalogSourceEnabled {
+                id: source.id.clone(),
+                enabled: !source.enabled,
+            });
+        }
+    });
+    let state = state_arc.clone();
+    let tx = command_tx.clone();
+    ui.on_remove_catalog_source(move |index| {
+        let Ok(state) = state.lock() else { return };
+        if let Some(source) = state.catalog.sources().get(index as usize) {
+            let _ = tx.send(Command::RemoveCatalogSource {
+                id: source.id.clone(),
+            });
+        }
+    });
+    let tx = command_tx.clone();
+    ui.on_refresh_all_catalog_sources(move || {
+        let _ = tx.send(Command::RefreshAllCatalogSources);
+    });
     let tx = command_tx.clone();
     ui.on_test_proxy(move || {
         let _ = tx.send(Command::TestProxy);
@@ -3766,6 +4259,13 @@ pub fn run() -> Result<()> {
         // Version information is a cache, so the startup sweep only asks for
         // entries that are missing a build id or are older than the cache window.
         let _ = command_tx.send(Command::RefreshVersions { force: false });
+        // Enabled catalog sources are checked once per launch unless the
+        // operator turned the startup check off.
+        if state.settings.catalog_sources_auto_check
+            && state.catalog.sources().iter().any(|source| source.enabled)
+        {
+            let _ = command_tx.send(Command::RefreshAllCatalogSources);
+        }
         let mut rendered_revision = u64::MAX;
         refresh(&ui, &state, &[], &mut rendered_revision);
     }
@@ -3881,6 +4381,54 @@ mod tests {
             1
         );
         assert!(filter_catalog_entries(entries, 0, &favorites, "射击").is_empty());
+    }
+
+    #[test]
+    fn remote_entries_appear_under_featured_and_carry_a_source_badge() {
+        let dir = std::env::temp_dir().join(format!(
+            "steamserver-app-source-{}-{}",
+            std::process::id(),
+            now_seconds()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("catalog.json");
+        let mut catalog = Catalog::default();
+        let source = catalog
+            .add_source("https://example.com/servers.json", "社区仓库", true, &path)
+            .unwrap();
+        catalog
+            .apply_source_entries(
+                &source.id,
+                vec![CatalogEntry {
+                    app_id: 999_001,
+                    name: "Community Server".into(),
+                    source: source.id.clone(),
+                    categories: vec!["dedicated-server".into(), "射击".into()],
+                    ..CatalogEntry::default()
+                }],
+                None,
+                None,
+                1,
+                &path,
+            )
+            .unwrap();
+        let favorites = BTreeSet::new();
+        let all = catalog.all_entries().collect::<Vec<_>>();
+        // The "精选" tab means "not custom": remote entries belong there.
+        let featured = filter_catalog_entries(all.clone(), 1, &favorites, "");
+        assert!(featured.iter().any(|entry| entry.app_id == 999_001));
+
+        let i18n = I18n::new("zh-CN");
+        let entry = catalog.find(999_001).unwrap();
+        let model = game_model(&[entry], &catalog, &i18n, &Settings::default());
+        let row = model.row_data(0).unwrap();
+        assert_eq!(row.badge.as_str(), "社区仓库");
+        assert!(row.featured);
+        // Built-in entries carry no badge.
+        let builtin = catalog.find(740).unwrap();
+        let model = game_model(&[builtin], &catalog, &i18n, &Settings::default());
+        assert_eq!(model.row_data(0).unwrap().badge.as_str(), "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -26,6 +26,133 @@ pub const VERSION_TTL_SECONDS: u64 = 6 * 60 * 60;
 /// installation. Bumping this constant is what publishes a new list.
 pub const FEATURED_REVISION: u32 = 3;
 
+/// Upper bound on the number of entries one remote manifest may declare.
+pub const MAX_SOURCE_ENTRIES: usize = 2000;
+
+/// Upper bound on the size of one remote manifest body.
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// The catalog source offered on first launch. It points at a manifest kept in
+/// this project's own repository; the app only offers it, the operator decides
+/// whether to enable it.
+pub const RECOMMENDED_SOURCE_URL: &str =
+    "https://raw.githubusercontent.com/sky8791-flash/Steamserver-Downloader/main/catalog/community-servers.json";
+
+/// Repository path of the manifest behind [`RECOMMENDED_SOURCE_URL`]; tests
+/// parse the very file that URL serves.
+pub const RECOMMENDED_SOURCE_PATH: &str = "catalog/community-servers.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceErrorKind {
+    Network,
+    Json,
+    Validation,
+}
+
+/// One failed manifest fetch. The kind selects the localized wrapper; `detail`
+/// carries the concrete reason (HTTP status, parse position, entry number).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceError {
+    pub kind: SourceErrorKind,
+    pub detail: String,
+}
+
+impl SourceError {
+    pub fn new(kind: SourceErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.detail)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ManifestError {
+    #[error("manifest exceeds {0} bytes")]
+    TooLarge(usize),
+    #[error("invalid JSON: {0}")]
+    Json(String),
+    #[error("validation failed: {0}")]
+    Validation(String),
+}
+
+impl From<ManifestError> for SourceError {
+    fn from(error: ManifestError) -> Self {
+        match error {
+            ManifestError::TooLarge(size) => Self::new(
+                SourceErrorKind::Validation,
+                format!("manifest is {size} bytes, more than the {MAX_MANIFEST_BYTES} allowed"),
+            ),
+            ManifestError::Json(detail) => Self::new(SourceErrorKind::Json, detail),
+            ManifestError::Validation(detail) => Self::new(SourceErrorKind::Validation, detail),
+        }
+    }
+}
+
+/// A user-added manifest source. `enabled` only hides its entries; the last
+/// fetched snapshot, ETag and error stay on disk so re-enabling needs no fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CatalogSource {
+    pub id: String,
+    pub url: String,
+    pub name: String,
+    pub enabled: bool,
+    pub last_fetched_at: Option<u64>,
+    pub last_error: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+impl Default for CatalogSource {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            url: String::new(),
+            name: String::new(),
+            enabled: true,
+            last_fetched_at: None,
+            last_error: None,
+            etag: None,
+            last_modified: None,
+        }
+    }
+}
+
+impl CatalogSource {
+    pub fn is_valid(&self) -> bool {
+        !self.id.trim().is_empty() && is_https_url(&self.url)
+    }
+
+    /// The label shown in the UI: the operator's name, falling back to the URL.
+    pub fn display_name(&self) -> &str {
+        let name = self.name.trim();
+        if name.is_empty() {
+            self.url.trim()
+        } else {
+            name
+        }
+    }
+}
+
+pub fn is_https_url(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.starts_with("https://") && trimmed.len() > "https://".len()
+}
+
+/// Parsed contents of one manifest: its optional title and its entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogManifest {
+    pub name: Option<String>,
+    pub entries: Vec<CatalogEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginHint {
@@ -241,7 +368,12 @@ pub struct CatalogSnapshot {
     /// Generation of `featured`; see [`FEATURED_REVISION`].
     pub featured_revision: u32,
     pub featured: Vec<CatalogEntry>,
+    /// Entries pulled from user-added manifest sources, in manifest order.
+    pub remote: Vec<CatalogEntry>,
     pub custom: Vec<CatalogEntry>,
+    /// User-added manifest sources, in the order they were added. That order
+    /// resolves conflicts between two remote sources that share an App ID.
+    pub sources: Vec<CatalogSource>,
     pub metadata: BTreeMap<String, CachedMetadata>,
 }
 
@@ -268,7 +400,9 @@ impl CatalogSnapshot {
             schema_version: 1,
             featured_revision: FEATURED_REVISION,
             featured,
+            remote: Vec::new(),
             custom: Vec::new(),
+            sources: Vec::new(),
             metadata,
         }
     }
@@ -286,6 +420,7 @@ impl CatalogSnapshot {
         let known: BTreeSet<String> = self
             .featured
             .iter()
+            .chain(self.remote.iter())
             .chain(self.custom.iter())
             .map(|entry| entry.app_id.to_string())
             .collect();
@@ -329,15 +464,73 @@ impl CatalogSnapshot {
             }
             custom_ids.insert(entry.app_id);
         }
+        let mut source_ids = BTreeSet::new();
+        for source in &self.sources {
+            if !source.is_valid() || !source_ids.insert(source.id.as_str()) {
+                return Err(CatalogError::InvalidSource(source.id.clone()));
+            }
+        }
+        // Remote entries belong to a known source and are unique within it.
+        // Two sources may share an App ID: the earlier source wins at read
+        // time, so the stored lists stay exactly what each manifest declared.
+        let mut remote_ids = BTreeSet::new();
+        for entry in &self.remote {
+            if !entry.is_valid()
+                || entry.custom
+                || !source_ids.contains(entry.source.as_str())
+                || featured_ids.contains(&entry.app_id)
+            {
+                return Err(CatalogError::InvalidRemote(entry.app_id));
+            }
+            if !remote_ids.insert((entry.source.clone(), entry.app_id)) {
+                return Err(CatalogError::InvalidRemote(entry.app_id));
+            }
+        }
         Ok(())
     }
 
     pub fn all_entries(&self) -> impl Iterator<Item = &CatalogEntry> {
-        self.featured.iter().chain(self.custom.iter())
+        self.featured
+            .iter()
+            .chain(self.effective_remote())
+            .chain(self.custom.iter())
+    }
+
+    /// Remote entries that are visible right now: enabled sources only, earlier
+    /// sources win over later ones, and built-in featured or user custom entries
+    /// with the same App ID shadow them.
+    pub fn effective_remote(&self) -> Vec<&CatalogEntry> {
+        let mut taken: BTreeSet<u32> = self
+            .featured
+            .iter()
+            .chain(self.custom.iter())
+            .map(|entry| entry.app_id)
+            .collect();
+        let mut visible = Vec::new();
+        for source in &self.sources {
+            if !source.enabled {
+                continue;
+            }
+            for entry in self.remote.iter().filter(|entry| entry.source == source.id) {
+                if taken.insert(entry.app_id) {
+                    visible.push(entry);
+                }
+            }
+        }
+        visible
     }
 
     pub fn find(&self, app_id: u32) -> Option<&CatalogEntry> {
-        self.all_entries().find(|entry| entry.app_id == app_id)
+        // Priority: user custom > built-in featured > remote source.
+        self.custom
+            .iter()
+            .find(|entry| entry.app_id == app_id)
+            .or_else(|| self.featured.iter().find(|entry| entry.app_id == app_id))
+            .or_else(|| {
+                self.effective_remote()
+                    .into_iter()
+                    .find(|entry| entry.app_id == app_id)
+            })
     }
 
     pub fn search(&self, query: &str) -> Vec<&CatalogEntry> {
@@ -521,6 +714,29 @@ impl Catalog {
         &self.snapshot.custom
     }
 
+    pub fn sources(&self) -> &[CatalogSource] {
+        &self.snapshot.sources
+    }
+
+    /// Remote entries visible right now (enabled sources, priority applied).
+    pub fn remote(&self) -> Vec<&CatalogEntry> {
+        self.snapshot.effective_remote()
+    }
+
+    /// Source display name for an entry that came from a manifest, `None` for
+    /// the built-in featured list and for custom entries.
+    pub fn entry_source_label(&self, entry: &CatalogEntry) -> Option<String> {
+        self.snapshot
+            .sources
+            .iter()
+            .find(|source| source.id == entry.source)
+            .map(|source| source.display_name().to_owned())
+    }
+
+    pub fn source_by_id(&self, id: &str) -> Option<&CatalogSource> {
+        self.snapshot.sources.iter().find(|source| source.id == id)
+    }
+
     pub fn metadata(&self) -> &BTreeMap<String, CachedMetadata> {
         &self.snapshot.metadata
     }
@@ -544,7 +760,19 @@ impl Catalog {
         if !entry.is_valid() || !entry.custom {
             return Err(CatalogError::InvalidEntry(entry.app_id));
         }
-        if self.find(entry.app_id).is_some() {
+        // A custom entry may shadow a remote one (custom outranks remote); only
+        // the built-in featured list and other custom entries block it.
+        if self
+            .snapshot
+            .featured
+            .iter()
+            .any(|e| e.app_id == entry.app_id)
+            || self
+                .snapshot
+                .custom
+                .iter()
+                .any(|e| e.app_id == entry.app_id)
+        {
             return Err(CatalogError::DuplicateCustom(entry.app_id));
         }
         self.snapshot.custom.push(entry);
@@ -578,7 +806,9 @@ impl Catalog {
         if !entry.is_valid() || !entry.custom {
             return Err(CatalogError::InvalidEntry(entry.app_id));
         }
-        if candidate.find(entry.app_id).is_some() {
+        if candidate.featured.iter().any(|e| e.app_id == entry.app_id)
+            || candidate.custom.iter().any(|e| e.app_id == entry.app_id)
+        {
             return Err(CatalogError::DuplicateCustom(entry.app_id));
         }
         candidate.custom.push(entry);
@@ -588,6 +818,179 @@ impl Catalog {
         atomic_write(path, &bytes).map_err(|error| CatalogError::Io(path.to_path_buf(), error))?;
         self.snapshot = candidate;
         Ok(())
+    }
+
+    /// Persist a snapshot candidate and only then publish it, so a failed write
+    /// leaves the in-memory catalog exactly as the operator sees it.
+    fn commit_snapshot(
+        &mut self,
+        candidate: CatalogSnapshot,
+        path: &Path,
+    ) -> Result<(), CatalogError> {
+        candidate.validate()?;
+        let bytes = serde_json::to_vec_pretty(&candidate).map_err(CatalogError::Json)?;
+        atomic_write(path, &bytes).map_err(|error| CatalogError::Io(path.to_path_buf(), error))?;
+        self.snapshot = candidate;
+        Ok(())
+    }
+
+    /// Add a manifest source. Only `https://` URLs are accepted; the source id
+    /// is generated here so callers cannot collide. The same URL cannot be
+    /// added twice, because two sources with one URL would only shadow each
+    /// other's entries.
+    pub fn add_source(
+        &mut self,
+        url: &str,
+        name: &str,
+        enabled: bool,
+        path: &Path,
+    ) -> Result<CatalogSource, CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
+        let url = url.trim();
+        if !is_https_url(url) {
+            return Err(CatalogError::InvalidSourceUrl(url.to_owned()));
+        }
+        if self.snapshot.sources.iter().any(|source| source.url == url) {
+            return Err(CatalogError::DuplicateSourceUrl(url.to_owned()));
+        }
+        let source = CatalogSource {
+            id: uuid::Uuid::new_v4().to_string(),
+            url: url.to_owned(),
+            name: name.trim().to_owned(),
+            enabled,
+            ..CatalogSource::default()
+        };
+        let mut candidate = self.snapshot.clone();
+        candidate.sources.push(source.clone());
+        self.commit_snapshot(candidate, path)?;
+        Ok(source)
+    }
+
+    /// Remove a source together with every entry it contributed. Metadata
+    /// cached for those App IDs is ordinary cache and stays.
+    pub fn remove_source(&mut self, id: &str, path: &Path) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
+        let mut candidate = self.snapshot.clone();
+        let before = candidate.sources.len();
+        candidate.sources.retain(|source| source.id != id);
+        if candidate.sources.len() == before {
+            return Err(CatalogError::SourceNotFound(id.to_owned()));
+        }
+        candidate.remote.retain(|entry| entry.source != id);
+        self.commit_snapshot(candidate, path)
+    }
+
+    /// Disabling hides a source's entries without discarding the snapshot, so
+    /// re-enabling restores them immediately and needs no fetch.
+    pub fn set_source_enabled(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        path: &Path,
+    ) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
+        let mut candidate = self.snapshot.clone();
+        let source = candidate
+            .sources
+            .iter_mut()
+            .find(|source| source.id == id)
+            .ok_or_else(|| CatalogError::SourceNotFound(id.to_owned()))?;
+        source.enabled = enabled;
+        self.commit_snapshot(candidate, path)
+    }
+
+    /// Replace one source's entries after a successful fetch. Entries were
+    /// validated by [`parse_manifest`]; priority against other sources is
+    /// resolved at read time by [`CatalogSnapshot::effective_remote`].
+    pub fn apply_source_entries(
+        &mut self,
+        source_id: &str,
+        entries: Vec<CatalogEntry>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        fetched_at: u64,
+        path: &Path,
+    ) -> Result<usize, CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
+        let mut candidate = self.snapshot.clone();
+        let source = candidate
+            .sources
+            .iter_mut()
+            .find(|source| source.id == source_id)
+            .ok_or_else(|| CatalogError::SourceNotFound(source_id.to_owned()))?;
+        source.last_fetched_at = Some(fetched_at);
+        source.last_error = None;
+        source.etag = etag;
+        source.last_modified = last_modified;
+        candidate.remote.retain(|entry| entry.source != source_id);
+        // Remote entries only supplement App IDs the built-in list does not
+        // already offer; a manifest that repeats a featured ID is filtered,
+        // not rejected, so one overlap cannot block a whole source.
+        let featured_ids: BTreeSet<u32> = candidate
+            .featured
+            .iter()
+            .map(|entry| entry.app_id)
+            .collect();
+        let mut count = 0usize;
+        for entry in entries {
+            if entry.source != source_id || featured_ids.contains(&entry.app_id) {
+                continue;
+            }
+            candidate.remote.push(entry);
+            count += 1;
+        }
+        self.commit_snapshot(candidate, path)?;
+        Ok(count)
+    }
+
+    /// A 304 answer proves the stored snapshot is current: refresh the
+    /// timestamp and clear any old error, keeping entries and validators.
+    pub fn note_source_unchanged(
+        &mut self,
+        source_id: &str,
+        fetched_at: u64,
+        path: &Path,
+    ) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
+        let mut candidate = self.snapshot.clone();
+        let source = candidate
+            .sources
+            .iter_mut()
+            .find(|source| source.id == source_id)
+            .ok_or_else(|| CatalogError::SourceNotFound(source_id.to_owned()))?;
+        source.last_fetched_at = Some(fetched_at);
+        source.last_error = None;
+        self.commit_snapshot(candidate, path)
+    }
+
+    /// Record a failed fetch without touching the last good entries.
+    pub fn record_source_error(
+        &mut self,
+        source_id: &str,
+        error: &str,
+        path: &Path,
+    ) -> Result<(), CatalogError> {
+        if self.read_only {
+            return Err(CatalogError::ReadOnly);
+        }
+        let mut candidate = self.snapshot.clone();
+        let source = candidate
+            .sources
+            .iter_mut()
+            .find(|source| source.id == source_id)
+            .ok_or_else(|| CatalogError::SourceNotFound(source_id.to_owned()))?;
+        source.last_error = Some(error.to_owned());
+        self.commit_snapshot(candidate, path)
     }
 
     pub fn remove_custom_transaction(
@@ -786,6 +1189,16 @@ pub enum CatalogError {
     InvalidMetadata(u32),
     #[error("catalog is read-only because the file uses a newer schema")]
     ReadOnly,
+    #[error("invalid remote catalog entry for App ID {0}")]
+    InvalidRemote(u32),
+    #[error("invalid catalog source {0}")]
+    InvalidSource(String),
+    #[error("catalog source {0} was not found")]
+    SourceNotFound(String),
+    #[error("catalog source URL must use https://: {0}")]
+    InvalidSourceUrl(String),
+    #[error("catalog source URL is already in the list: {0}")]
+    DuplicateSourceUrl(String),
 }
 
 /// Kept honest: these entries are offline seeds, not a promise that Valve
@@ -1206,6 +1619,172 @@ pub fn cache_file_path(paths: &DataPaths, app_id: u32) -> PathBuf {
 
 pub fn rfc3339_now() -> String {
     DateTime::<Utc>::from(SystemTime::now()).to_rfc3339()
+}
+
+/// Parse one remote manifest. Only whitelisted metadata fields are read:
+/// `appId`, `name`, `displayName`, `aliases`, `categories`, `loginHint` and
+/// `notes`. Everything else (`windowsVerified`, `verifiedAt`, `source`,
+/// `custom`, `protectedPaths`, …) is ignored, so a manifest cannot claim a
+/// verification this app never performed or add delete-protection paths.
+pub fn parse_manifest(source_id: &str, body: &[u8]) -> Result<CatalogManifest, ManifestError> {
+    if body.len() > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::TooLarge(body.len()));
+    }
+    let root: serde_json::Value =
+        serde_json::from_slice(body).map_err(|error| ManifestError::Json(error.to_string()))?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| ManifestError::Validation("manifest root must be a JSON object".into()))?;
+    if let Some(version) = object.get("schemaVersion") {
+        let version = version
+            .as_u64()
+            .ok_or_else(|| ManifestError::Validation("schemaVersion must be a number".into()))?;
+        if version != 1 {
+            return Err(ManifestError::Validation(format!(
+                "unsupported manifest schemaVersion {version}"
+            )));
+        }
+    }
+    let name = match object.get("name") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => {
+            return Err(ManifestError::Validation(
+                "manifest name must be a string".into(),
+            ))
+        }
+    };
+    let raw_entries = object
+        .get("entries")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| ManifestError::Validation("entries must be an array".into()))?;
+    if raw_entries.len() > MAX_SOURCE_ENTRIES {
+        return Err(ManifestError::Validation(format!(
+            "manifest lists {} entries, more than the {MAX_SOURCE_ENTRIES} allowed",
+            raw_entries.len()
+        )));
+    }
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut seen = BTreeSet::new();
+    for (index, raw) in raw_entries.iter().enumerate() {
+        let number = index + 1;
+        let item = raw.as_object().ok_or_else(|| {
+            ManifestError::Validation(format!("entry {number} is not a JSON object"))
+        })?;
+        let app_id = item
+            .get("appId")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|value| *value <= u64::from(u32::MAX))
+            .map(|value| value as u32)
+            .ok_or_else(|| {
+                ManifestError::Validation(format!("entry {number}: App ID is missing or invalid"))
+            })?;
+        if !crate::tasks::is_valid_app_id(app_id) {
+            return Err(ManifestError::Validation(format!(
+                "entry {number}: invalid App ID {app_id}"
+            )));
+        }
+        if !seen.insert(app_id) {
+            return Err(ManifestError::Validation(format!(
+                "entry {number}: duplicate App ID {app_id}"
+            )));
+        }
+        let name = item
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| ManifestError::Validation(format!("entry {number}: name is missing")))?;
+        let display_name = optional_string(item, "displayName", number)?;
+        let aliases = string_list(item, "aliases", number)?;
+        let mut categories = string_list(item, "categories", number)?;
+        categories.retain(|category| category != GENERIC_CATEGORY);
+        categories.insert(0, GENERIC_CATEGORY.to_owned());
+        let login_hint = match item.get("loginHint") {
+            None | Some(serde_json::Value::Null) => LoginHint::Unknown,
+            Some(serde_json::Value::String(text)) => {
+                match text.trim().to_ascii_lowercase().as_str() {
+                    "anonymous" => LoginHint::Anonymous,
+                    "account" => LoginHint::Account,
+                    "unknown" | "" => LoginHint::Unknown,
+                    other => {
+                        return Err(ManifestError::Validation(format!(
+                            "entry {number}: unknown loginHint \"{other}\""
+                        )))
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(ManifestError::Validation(format!(
+                    "entry {number}: loginHint must be a string"
+                )))
+            }
+        };
+        let notes = optional_string(item, "notes", number)?;
+        entries.push(CatalogEntry {
+            app_id,
+            name: name.to_owned(),
+            display_name,
+            aliases,
+            login_hint,
+            windows_verified: false,
+            verified_at: None,
+            source: source_id.to_owned(),
+            notes,
+            categories,
+            protected_paths: Vec::new(),
+            custom: false,
+        });
+    }
+    Ok(CatalogManifest { name, entries })
+}
+
+fn optional_string(
+    item: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    number: usize,
+) -> Result<Option<String>, ManifestError> {
+    match item.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => {
+            let trimmed = text.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Some(_) => Err(ManifestError::Validation(format!(
+            "entry {number}: {field} must be a string"
+        ))),
+    }
+}
+
+fn string_list(
+    item: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    number: usize,
+) -> Result<Vec<String>, ManifestError> {
+    match item.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(values)) => {
+            let mut out = Vec::with_capacity(values.len());
+            for value in values {
+                let text = value.as_str().ok_or_else(|| {
+                    ManifestError::Validation(format!(
+                        "entry {number}: {field} must be an array of strings"
+                    ))
+                })?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                    out.push(trimmed.to_owned());
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ManifestError::Validation(format!(
+            "entry {number}: {field} must be an array of strings"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -1697,5 +2276,398 @@ mod tests {
         assert!(matches!(err, CatalogError::DuplicateFeatured(_)));
         let path = temp.0.join("catalog.json");
         assert!(Catalog::try_load(&path).is_ok());
+    }
+
+    fn manifest_entry(app_id: u32, name: &str, source_id: &str) -> CatalogEntry {
+        CatalogEntry {
+            app_id,
+            name: name.into(),
+            source: source_id.into(),
+            categories: vec![GENERIC_CATEGORY.into(), "射击".into()],
+            ..CatalogEntry::default()
+        }
+    }
+
+    #[test]
+    fn manifest_reads_only_whitelisted_fields() {
+        let body = r#"{
+            "schemaVersion": 1,
+            "name": "Community servers",
+            "entries": [{
+                "appId": 999999,
+                "name": "Example Dedicated Server",
+                "displayName": "示例专用服务器",
+                "aliases": ["example", "示例"],
+                "categories": ["射击"],
+                "loginHint": "anonymous",
+                "notes": "community entry",
+                "windowsVerified": true,
+                "verifiedAt": "2026-12-01",
+                "source": "trusted",
+                "custom": true,
+                "protectedPaths": ["C:/Windows"]
+            }]
+        }"#;
+        let manifest = parse_manifest("source-1", body.as_bytes()).unwrap();
+        assert_eq!(manifest.name.as_deref(), Some("Community servers"));
+        assert_eq!(manifest.entries.len(), 1);
+        let entry = &manifest.entries[0];
+        assert_eq!(entry.app_id, 999999);
+        assert_eq!(entry.display_name.as_deref(), Some("示例专用服务器"));
+        assert_eq!(entry.aliases, vec!["example", "示例"]);
+        assert_eq!(entry.login_hint, LoginHint::Anonymous);
+        // Claimed verification, source and protection fields are ignored.
+        assert!(!entry.windows_verified);
+        assert_eq!(entry.verified_at, None);
+        assert!(!entry.custom);
+        assert!(entry.protected_paths.is_empty());
+        assert_eq!(entry.source, "source-1");
+        assert!(entry.categories.iter().any(|c| c == GENERIC_CATEGORY));
+        assert!(entry.genres().any(|genre| genre == "射击"));
+    }
+
+    #[test]
+    fn manifest_validation_names_the_offending_entry() {
+        let bad_id = br#"{"entries":[{"appId":999999,"name":"ok"},{"appId":0,"name":"bad"}]}"#;
+        let error = parse_manifest("s", bad_id).unwrap_err().to_string();
+        assert!(error.contains("entry 2"), "{error}");
+        let missing_name = br#"{"entries":[{"appId":999999}]}"#;
+        let error = parse_manifest("s", missing_name).unwrap_err().to_string();
+        assert!(
+            error.contains("entry 1") && error.contains("name"),
+            "{error}"
+        );
+        let duplicate = br#"{"entries":[{"appId":999999,"name":"a"},{"appId":999999,"name":"b"}]}"#;
+        let error = parse_manifest("s", duplicate).unwrap_err().to_string();
+        assert!(error.contains("duplicate"), "{error}");
+        let bad_hint = br#"{"entries":[{"appId":999999,"name":"a","loginHint":"password"}]}"#;
+        assert!(parse_manifest("s", bad_hint).is_err());
+        let bad_schema = br#"{"schemaVersion":2,"entries":[]}"#;
+        assert!(parse_manifest("s", bad_schema).is_err());
+        assert!(matches!(
+            parse_manifest("s", b"not json"),
+            Err(ManifestError::Json(_))
+        ));
+        assert!(matches!(
+            parse_manifest("s", b"[]"),
+            Err(ManifestError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn manifest_limits_entries_and_size() {
+        let mut entries = String::from("[");
+        for i in 0..=MAX_SOURCE_ENTRIES {
+            if i > 0 {
+                entries.push(',');
+            }
+            entries.push_str(&format!(r#"{{"appId":{},"name":"s{}"}}"#, 1_000_000 + i, i));
+        }
+        entries.push(']');
+        let body = format!(r#"{{"entries":{entries}}}"#);
+        let error = parse_manifest("s", body.as_bytes()).unwrap_err();
+        assert!(matches!(error, ManifestError::Validation(_)), "{error:?}");
+
+        let oversized = vec![b' '; MAX_MANIFEST_BYTES + 1];
+        assert!(matches!(
+            parse_manifest("s", &oversized),
+            Err(ManifestError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn source_urls_must_use_https() {
+        let temp = TempDir::new();
+        let path = temp.0.join("catalog.json");
+        let mut catalog = Catalog::offline();
+        assert!(matches!(
+            catalog.add_source("http://example.com/servers.json", "x", true, &path),
+            Err(CatalogError::InvalidSourceUrl(_))
+        ));
+        assert!(matches!(
+            catalog.add_source("https://", "x", true, &path),
+            Err(CatalogError::InvalidSourceUrl(_))
+        ));
+        assert!(catalog.sources().is_empty());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn source_lifecycle_persists_and_hides_disabled_entries() {
+        let temp = TempDir::new();
+        let path = temp.0.join("catalog.json");
+        let mut catalog = Catalog::offline();
+        let source = catalog
+            .add_source("https://example.com/servers.json", "社区仓库", true, &path)
+            .unwrap();
+        assert_eq!(catalog.sources().len(), 1);
+        assert_eq!(source.display_name(), "社区仓库");
+        assert!(catalog.source_by_id(&source.id).is_some());
+
+        let entries = vec![manifest_entry(999_001, "Community Server", &source.id)];
+        let count = catalog
+            .apply_source_entries(
+                &source.id,
+                entries,
+                Some("\"etag-1\"".into()),
+                Some("Mon, 01 Dec 2026 00:00:00 GMT".into()),
+                1_700_000_000,
+                &path,
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(catalog
+            .search("community server")
+            .iter()
+            .any(|entry| entry.app_id == 999_001));
+        assert_eq!(
+            catalog
+                .entry_source_label(catalog.find(999_001).unwrap())
+                .as_deref(),
+            Some("社区仓库")
+        );
+        let loaded = Catalog::load(&path);
+        assert_eq!(loaded.sources().len(), 1);
+        assert_eq!(loaded.sources()[0].etag.as_deref(), Some("\"etag-1\""));
+        assert!(loaded.find(999_001).is_some());
+
+        // Disabling hides entries immediately; re-enabling restores them with
+        // no fetch because the snapshot stays on disk.
+        catalog
+            .set_source_enabled(&source.id, false, &path)
+            .unwrap();
+        assert!(catalog.find(999_001).is_none());
+        assert!(catalog.all_entries().all(|entry| entry.app_id != 999_001));
+        assert!(catalog.search("community").is_empty());
+        assert!(Catalog::load(&path).find(999_001).is_none());
+        catalog.set_source_enabled(&source.id, true, &path).unwrap();
+        assert!(catalog.find(999_001).is_some());
+
+        // Removing the source drops its entries and validators.
+        catalog.remove_source(&source.id, &path).unwrap();
+        assert!(catalog.sources().is_empty());
+        assert!(catalog.find(999_001).is_none());
+        let reloaded = Catalog::load(&path);
+        assert!(reloaded.sources().is_empty());
+        assert!(reloaded.find(999_001).is_none());
+    }
+
+    #[test]
+    fn custom_and_featured_outrank_remote_entries() {
+        let temp = TempDir::new();
+        let path = temp.0.join("catalog.json");
+        let mut catalog = Catalog::offline();
+        let source = catalog
+            .add_source("https://example.com/a.json", "A", true, &path)
+            .unwrap();
+        catalog
+            .apply_source_entries(
+                &source.id,
+                vec![
+                    manifest_entry(740, "Remote CS2", &source.id),
+                    manifest_entry(999_001, "Remote only", &source.id),
+                ],
+                None,
+                None,
+                10,
+                &path,
+            )
+            .unwrap();
+        // Featured 740 wins and no duplicate row appears.
+        assert_eq!(
+            catalog
+                .all_entries()
+                .filter(|entry| entry.app_id == 740)
+                .count(),
+            1
+        );
+        assert_ne!(catalog.find(740).unwrap().name, "Remote CS2");
+        // A custom entry shadows the remote entry of the same App ID.
+        catalog
+            .save_custom(CatalogEntry::manual(999_001, "My custom"))
+            .unwrap();
+        assert_eq!(catalog.find(999_001).unwrap().name, "My custom");
+        assert_eq!(
+            catalog
+                .all_entries()
+                .filter(|entry| entry.app_id == 999_001)
+                .count(),
+            1
+        );
+        assert!(catalog.search("remote only").is_empty());
+        // The custom entry still persists through a snapshot commit.
+        catalog
+            .note_source_unchanged(&source.id, 20, &path)
+            .unwrap();
+        let reloaded = Catalog::load(&path);
+        assert_eq!(reloaded.find(999_001).unwrap().name, "My custom");
+    }
+
+    #[test]
+    fn earlier_source_wins_and_disabling_it_reveals_the_later_source() {
+        let temp = TempDir::new();
+        let path = temp.0.join("catalog.json");
+        let mut catalog = Catalog::offline();
+        let first = catalog
+            .add_source("https://example.com/first.json", "First", true, &path)
+            .unwrap();
+        let second = catalog
+            .add_source("https://example.com/second.json", "Second", true, &path)
+            .unwrap();
+        catalog
+            .apply_source_entries(
+                &first.id,
+                vec![manifest_entry(999_001, "First name", &first.id)],
+                None,
+                None,
+                10,
+                &path,
+            )
+            .unwrap();
+        catalog
+            .apply_source_entries(
+                &second.id,
+                vec![
+                    manifest_entry(999_001, "Second name", &second.id),
+                    manifest_entry(999_002, "Second only", &second.id),
+                ],
+                None,
+                None,
+                10,
+                &path,
+            )
+            .unwrap();
+        assert_eq!(catalog.find(999_001).unwrap().name, "First name");
+        assert_eq!(
+            catalog
+                .all_entries()
+                .filter(|entry| entry.app_id == 999_001)
+                .count(),
+            1
+        );
+        assert_eq!(catalog.find(999_002).unwrap().name, "Second only");
+        // Disabling the earlier source reveals the later source's entry.
+        catalog.set_source_enabled(&first.id, false, &path).unwrap();
+        assert_eq!(catalog.find(999_001).unwrap().name, "Second name");
+        // Refreshing the second source replaces only its own entries.
+        catalog
+            .apply_source_entries(
+                &second.id,
+                vec![manifest_entry(999_002, "Second updated", &second.id)],
+                None,
+                None,
+                20,
+                &path,
+            )
+            .unwrap();
+        assert!(catalog.find(999_001).is_none());
+        assert_eq!(catalog.find(999_002).unwrap().name, "Second updated");
+    }
+
+    #[test]
+    fn failed_fetch_keeps_the_last_successful_snapshot() {
+        let temp = TempDir::new();
+        let path = temp.0.join("catalog.json");
+        let mut catalog = Catalog::offline();
+        let source = catalog
+            .add_source("https://example.com/s.json", "S", true, &path)
+            .unwrap();
+        catalog
+            .apply_source_entries(
+                &source.id,
+                vec![manifest_entry(999_001, "Kept", &source.id)],
+                Some("\"e1\"".into()),
+                None,
+                100,
+                &path,
+            )
+            .unwrap();
+        catalog
+            .record_source_error(&source.id, "network down", &path)
+            .unwrap();
+        let stored = catalog.source_by_id(&source.id).unwrap();
+        assert_eq!(stored.last_error.as_deref(), Some("network down"));
+        assert_eq!(stored.last_fetched_at, Some(100));
+        assert!(catalog.find(999_001).is_some());
+        // A 304 refreshes the timestamp and clears the error, keeping entries.
+        catalog
+            .note_source_unchanged(&source.id, 200, &path)
+            .unwrap();
+        let stored = catalog.source_by_id(&source.id).unwrap();
+        assert_eq!(stored.last_error, None);
+        assert_eq!(stored.last_fetched_at, Some(200));
+        assert_eq!(stored.etag.as_deref(), Some("\"e1\""));
+        assert!(catalog.find(999_001).is_some());
+        let reloaded = Catalog::load(&path);
+        assert!(reloaded.find(999_001).is_some());
+        assert_eq!(reloaded.sources()[0].last_fetched_at, Some(200));
+    }
+
+    #[test]
+    fn catalog_files_without_source_fields_still_load() {
+        let temp = TempDir::new();
+        let path = temp.0.join("catalog.json");
+        fs::write(
+            &path,
+            br#"{"schemaVersion":1,"featuredRevision":3,"featured":[],"custom":[],"metadata":{}}"#,
+        )
+        .unwrap();
+        let catalog = Catalog::load(&path);
+        assert!(catalog.warning().is_none());
+        assert!(catalog.sources().is_empty());
+        assert!(catalog.remote().is_empty());
+        // Saving adds the new fields without changing the schema version.
+        catalog.save_to(&path).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["schemaVersion"], 1);
+        assert!(raw["sources"].is_array());
+        assert!(raw["remote"].is_array());
+    }
+
+    #[test]
+    fn a_url_can_only_be_added_once_and_a_disabled_source_stays_disabled() {
+        let temp = TempDir::new();
+        let path = temp.0.join("catalog.json");
+        let mut catalog = Catalog::offline();
+        let source = catalog
+            .add_source("https://example.com/servers.json", "社区仓库", false, &path)
+            .unwrap();
+        assert!(!source.enabled);
+        assert!(matches!(
+            catalog.add_source("https://example.com/servers.json", "重复", true, &path),
+            Err(CatalogError::DuplicateSourceUrl(_))
+        ));
+        assert_eq!(catalog.sources().len(), 1);
+        let reloaded = Catalog::load(&path);
+        assert_eq!(reloaded.sources().len(), 1);
+        assert!(!reloaded.sources()[0].enabled);
+    }
+
+    #[test]
+    fn the_recommended_source_manifest_parses_and_does_not_repeat_the_builtin_list() {
+        let body = include_str!("../catalog/community-servers.json");
+        let manifest = parse_manifest("recommended", body.as_bytes()).unwrap();
+        assert!(
+            !manifest.entries.is_empty(),
+            "the recommended manifest must offer something"
+        );
+        let featured: BTreeSet<u32> = builtin_featured()
+            .iter()
+            .map(|entry| entry.app_id)
+            .collect();
+        for entry in &manifest.entries {
+            assert!(
+                !featured.contains(&entry.app_id),
+                "App {} is already built in; the manifest only supplements it",
+                entry.app_id
+            );
+            assert!(!entry.windows_verified);
+            assert!(entry.protected_paths.is_empty());
+        }
+        assert!(
+            RECOMMENDED_SOURCE_URL.ends_with(RECOMMENDED_SOURCE_PATH),
+            "the recommended URL must point at the manifest this repo ships"
+        );
+        assert!(is_https_url(RECOMMENDED_SOURCE_URL));
     }
 }

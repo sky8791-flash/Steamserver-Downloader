@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod catalog;
+pub mod catalog_source;
 pub mod config;
 pub mod credentials;
 pub mod diagnostics;

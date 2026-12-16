@@ -67,6 +67,13 @@ pub struct Settings {
     /// Install directory the operator picked for one App ID ("选择…"). Without
     /// this the picker would only survive until the next game selection.
     pub install_overrides: BTreeMap<String, PathBuf>,
+    /// Check enabled catalog sources once at startup.
+    pub catalog_sources_auto_check: bool,
+    /// The third-party source notice is shown once and then remembered.
+    pub catalog_sources_notice_acknowledged: bool,
+    /// The recommended catalog source has been offered once; deleting it must
+    /// not bring it back on the next launch.
+    pub catalog_recommended_seeded: bool,
 }
 
 impl Default for Settings {
@@ -92,6 +99,9 @@ impl Default for Settings {
             setup_complete: true,
             last_catalog_refresh: None,
             install_overrides: BTreeMap::new(),
+            catalog_sources_auto_check: true,
+            catalog_sources_notice_acknowledged: false,
+            catalog_recommended_seeded: false,
         }
     }
 }
