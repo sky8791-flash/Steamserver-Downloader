@@ -7,6 +7,11 @@ use steamserver_downloader::installer::{
     install_server, read_recovery_markers, InstallPhase, InstallRequest,
 };
 use steamserver_downloader::steamcmd::SteamcmdManager;
+use tokio::sync::Mutex;
+
+/// `FAKE_STEAMCMD_*` switches are process-wide, so every test that sets one
+/// must hold this lock for the whole run or a parallel test inherits it.
+static FAKE_STEAMCMD_ENV: Mutex<()> = Mutex::const_new(());
 
 fn temp_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -78,6 +83,7 @@ async fn install_one(base: &Path, target: PathBuf) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn installs_into_default_custom_and_servers_root_directories() {
+    let _guard = FAKE_STEAMCMD_ENV.lock().await;
     std::env::set_var("FAKE_STEAMCMD_LINES", "3");
     std::env::set_var("FAKE_STEAMCMD_LINE_PERIOD_MS", "0");
     let root = temp_root("install-paths");
@@ -147,5 +153,94 @@ async fn marker_failure_cleans_the_new_staging_directory() {
         .filter(|entry| entry.file_name() != ".recovery")
         .collect::<Vec<_>>();
     assert!(leftovers.is_empty(), "staging residue: {leftovers:?}");
+    let _ = fs::remove_dir_all(root);
+}
+
+/// SteamCMD prints `No subscription` when the login has no license for the
+/// App. Under an anonymous login that is not retryable and must be reported
+/// as its own error so the UI can tell the user to switch to an account; under
+/// an account login it is that account's licensing problem and must not be
+/// labelled as anonymous rejection, or the UI would send the user in a circle.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_subscription_is_labelled_by_login_mode() {
+    let _guard = FAKE_STEAMCMD_ENV.lock().await;
+    let root = temp_root("anonymous-rejected");
+    let target = root.join("servers").join("anonymous");
+    let staging_root = target.parent().unwrap().join(".staging");
+    let manager = SteamcmdManager::manual(fake_steamcmd()).unwrap();
+
+    std::env::set_var("FAKE_STEAMCMD_ANONYMOUS_REJECTED", "1");
+    let anonymous = install_server(
+        &manager,
+        InstallRequest {
+            app_id: 999_001,
+            target_dir: target.clone(),
+            staging_root: staging_root.clone(),
+            estimated_bytes: None,
+            anonymous: true,
+            username: None,
+            password: None,
+            beta_branch: None,
+            beta_password: None,
+            steam_guard_code: None,
+            password_provider: None,
+            stop_requested: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            task_directory: Some(root.join("scripts")),
+            events: None,
+        },
+    )
+    .await;
+    std::env::remove_var("FAKE_STEAMCMD_ANONYMOUS_REJECTED");
+
+    let error = anonymous.expect_err("anonymous install must fail");
+    assert!(
+        error
+            .downcast_ref::<steamserver_downloader::installer::AnonymousLoginRejected>()
+            .is_some(),
+        "expected AnonymousLoginRejected, got: {error:#}"
+    );
+    assert!(
+        !target.exists(),
+        "a rejected install must not publish a target directory"
+    );
+    let journals =
+        steamserver_downloader::installer::read_recovery_markers(&staging_root.join(".recovery"))
+            .unwrap();
+    assert!(
+        journals.is_empty(),
+        "a failure before the first rename must retire its journal: {journals:?}"
+    );
+
+    let account_target = root.join("servers").join("account");
+    let account_staging = account_target.parent().unwrap().join(".staging");
+    std::env::set_var("FAKE_STEAMCMD_ANONYMOUS_REJECTED", "1");
+    let result = install_server(
+        &manager,
+        InstallRequest {
+            app_id: 999_001,
+            target_dir: account_target.clone(),
+            staging_root: account_staging.clone(),
+            estimated_bytes: None,
+            anonymous: false,
+            username: Some("someone".into()),
+            password: Some("secret".into()),
+            beta_branch: None,
+            beta_password: None,
+            steam_guard_code: None,
+            password_provider: None,
+            stop_requested: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            task_directory: Some(root.join("scripts")),
+            events: None,
+        },
+    )
+    .await;
+
+    let error = result.expect_err("unlicensed account install must fail");
+    assert!(
+        error
+            .downcast_ref::<steamserver_downloader::installer::AnonymousLoginRejected>()
+            .is_none(),
+        "account failures must not be reported as anonymous rejection: {error:#}"
+    );
     let _ = fs::remove_dir_all(root);
 }

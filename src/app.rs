@@ -123,6 +123,9 @@ enum BackendEvent {
         id: String,
         status: TaskStatus,
         error: Option<String>,
+        /// SteamCMD refused the App for the anonymous login. Translated on the
+        /// UI thread, which owns the i18n table.
+        anonymous_rejected: bool,
     },
     Notice {
         message: String,
@@ -1160,10 +1163,13 @@ impl AppState {
                     .and_then(|runtime| runtime.block_on(run_one(job, event_tx.clone())))
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("task worker panicked")));
-            let (status, error) = match result {
-                Ok(()) => (TaskStatus::Completed, None),
+            let (status, error, anonymous_rejected) = match result {
+                Ok(()) => (TaskStatus::Completed, None, false),
                 Err(error) => {
                     let message = redact(&format!("{error:#}"));
+                    let anonymous_rejected = error
+                        .downcast_ref::<crate::installer::AnonymousLoginRejected>()
+                        .is_some();
                     let status = if error
                         .downcast_ref::<crate::installer::InstallStopped>()
                         .is_some()
@@ -1172,7 +1178,7 @@ impl AppState {
                     } else {
                         TaskStatus::Failed
                     };
-                    (status, Some(message))
+                    (status, Some(message), anonymous_rejected)
                 }
             };
             // A worker must always publish a terminal event; otherwise the queue
@@ -1181,6 +1187,7 @@ impl AppState {
                 id: task_id,
                 status,
                 error,
+                anonymous_rejected,
             });
         });
         self.touch();
@@ -1191,6 +1198,7 @@ impl AppState {
         &mut self,
         id: &str,
         status: TaskStatus,
+        error: Option<&str>,
         tx: &mpsc::Sender<BackendEvent>,
     ) -> Result<()> {
         if let Some(task) = self.queue.tasks().iter().find(|task| task.id == id) {
@@ -1199,7 +1207,18 @@ impl AppState {
                     .transition(id, TaskStatus::Finalizing, now_seconds())?;
             }
         }
-        self.queue.transition(id, status, now_seconds())?;
+        // The task row is where a failure is read later; a notice line is
+        // transient. Record the reason on the row so reopening the tasks page
+        // still explains why the task ended.
+        if status == TaskStatus::Failed {
+            if let Some(message) = error.filter(|message| !message.is_empty()) {
+                self.queue.fail(id, message, now_seconds())?;
+            } else {
+                self.queue.transition(id, status, now_seconds())?;
+            }
+        } else {
+            self.queue.transition(id, status, now_seconds())?;
+        }
         self.reload_pending_recoveries();
         self.touch();
         self.launch_next(tx)
@@ -1316,9 +1335,10 @@ fn game_model(
             login_hint: match entry.login_hint {
                 LoginHint::Anonymous => i18n.t("task.anonymous"),
                 LoginHint::Account => i18n.t("task.account"),
-                LoginHint::Unknown => "—",
+                LoginHint::Unknown => i18n.t("task.login_unknown"),
             }
             .into(),
+            note: entry.notes.clone().unwrap_or_default().into(),
             version: match catalog.latest_build(entry.app_id) {
                 Some((build, _)) => format!("build {build}").into(),
                 None => i18n.t("version.unknown").into(),
@@ -2017,15 +2037,24 @@ fn update_selection(ui: &MainWindow, state: &mut AppState) {
     if let Some(selection) = &state.selection {
         ui.set_selected_name(selection.name.clone().into());
         ui.set_selected_app_id(selection.id.clone().into());
+        sync_login_mode(ui, selection.login_hint);
         ui.set_selected_login_hint(
             match selection.login_hint {
                 LoginHint::Anonymous => state.i18n.t("task.anonymous"),
                 LoginHint::Account => state.i18n.t("task.account"),
-                LoginHint::Unknown => "—",
+                LoginHint::Unknown => state.i18n.t("task.login_unknown"),
             }
             .into(),
         );
         ui.set_install_dir(selection.install_dir.display().to_string().into());
+        ui.set_selected_note(
+            state
+                .catalog
+                .find(selection.app_id)
+                .and_then(|entry| entry.notes.as_deref())
+                .unwrap_or_default()
+                .into(),
+        );
         // The offline seed never claims a verified Windows download, so the
         // operator has to see that this entry's anonymity is unconfirmed.
         let verified = state
@@ -2045,6 +2074,18 @@ fn update_selection(ui: &MainWindow, state: &mut AppState) {
     }
     update_version_labels(ui, state);
     ui.set_can_start(state.can_start());
+}
+
+/// The catalog already knows whether this App accepts anonymous login. Leaving
+/// the toggle on the previous game's mode is how a user ends up with a
+/// "No subscription" failure they cannot explain. An unknown hint keeps
+/// whatever the user chose, because the catalog has nothing better to offer.
+fn sync_login_mode(ui: &MainWindow, hint: LoginHint) {
+    match hint {
+        LoginHint::Anonymous => ui.set_login_mode(0),
+        LoginHint::Account => ui.set_login_mode(1),
+        LoginHint::Unknown => {}
+    }
 }
 
 /// Latest public build versus what SteamCMD already wrote into the target
@@ -2677,14 +2718,30 @@ pub fn run() -> Result<()> {
                             state.touch();
                         }
                     }
-                    BackendEvent::Finished { id, status, error } => {
-                        if let Err(failure) = state.finish(&id, status, &events) {
+                    BackendEvent::Finished {
+                        id,
+                        status,
+                        error,
+                        anonymous_rejected,
+                    } => {
+                        // The raw chain reads "anonymous login rejected" and
+                        // tells the user nothing about what to do next. Replace
+                        // it with the one action that can make this App
+                        // downloadable, both on the notice line and on the task row.
+                        let error = if anonymous_rejected {
+                            Some(state.i18n.t("error.anonymous_rejected").to_string())
+                        } else {
+                            error
+                        };
+                        if let Err(failure) =
+                            state.finish(&id, status, error.as_deref(), &events)
+                        {
                             let _ = events.send(BackendEvent::Notice {
                                 message: format!("{failure:#}"),
                                 error: true,
                             });
                         }
-                        if let Some(error) = error {
+                        if let Some(error) = error.clone() {
                             ui.set_notice(error.into());
                         }
                         if state.pending_update_after_tasks
@@ -3005,6 +3062,9 @@ pub fn run() -> Result<()> {
         state.settings.last_selected_app_id = Some(app_id);
         let _ = state.persist_settings();
         state.touch();
+        // A hand-typed App ID has no catalog hint, so anonymous is the only
+        // mode that can be tried without the user typing credentials first.
+        ui.set_login_mode(0);
         update_selection(&ui, &mut state);
     });
 
@@ -4602,7 +4662,7 @@ mod tests {
             .transition(id, TaskStatus::Downloading, now)
             .unwrap();
         let (events, _receiver) = mpsc::channel();
-        state.finish(id, TaskStatus::Failed, &events).unwrap();
+        state.finish(id, TaskStatus::Failed, None, &events).unwrap();
         assert!(state
             .pending_recoveries
             .iter()

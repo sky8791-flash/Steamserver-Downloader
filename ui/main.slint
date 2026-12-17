@@ -9,6 +9,9 @@ export struct GameItem {
     name: string,
     app-id: string,
     login-hint: string,
+    // Catalog note shown in the detail pane, e.g. "this entry is the game
+    // body; the dedicated server files come with it". Empty when unset.
+    note: string,
     // Public branch build, e.g. "build 27133316"; "版本未知" until fetched.
     version: string,
     featured: bool,
@@ -773,6 +776,7 @@ export component MainWindow inherits Window {
     in-out property <string> selected-size-note;
     in-out property <string> selected-size-disclaimer;
     in-out property <string> selected-verified;
+    in-out property <string> selected-note;
     in-out property <string> install-dir;
     in-out property <string> steamcmd-path: "尚未配置 SteamCMD";
     in-out property <string> queue-state: "队列空闲";
@@ -1332,6 +1336,15 @@ export component MainWindow inherits Window {
                         text: root.selected-verified;
                         height: 16px;
                         overflow: elide;
+                    }
+                    // A catalog note is the only place that can say "this App is
+                    // the game body", so it must be visible before the user
+                    // commits to a multi-gigabyte download.
+                    if root.selected-note != "" : Hint {
+                        text: root.selected-note;
+                        height: 16px;
+                        overflow: elide;
+                        color: Skin.ink-2;
                     }
 
                     Rectangle { height: 6px; background: transparent; }

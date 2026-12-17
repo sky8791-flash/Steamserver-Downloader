@@ -49,6 +49,19 @@ fn main() {
         .unwrap_or(DEFAULT_LINE_PERIOD);
     let stdout = std::io::stdout();
     let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+    // Rejection mode: mimic what SteamCMD prints when an anonymous login has
+    // no license for the App, then exit non-zero without writing a manifest.
+    if std::env::var("FAKE_STEAMCMD_ANONYMOUS_REJECTED").is_ok() {
+        writeln!(out, "Connecting anonymously to Steam Public...OK").expect("write stdout");
+        writeln!(out, "app_update {app_id} validate").expect("write stdout");
+        writeln!(
+            out,
+            "ERROR! Failed to install app '{app_id}' (No subscription)"
+        )
+        .expect("write stdout");
+        out.flush().expect("flush stdout");
+        std::process::exit(3);
+    }
     let start = Instant::now();
     for i in 1..=lines {
         writeln!(

@@ -21,6 +21,13 @@ use crate::steamcmd::{EventForwarder, SteamcmdManager};
 #[error("installation stopped")]
 pub struct InstallStopped;
 
+/// SteamCMD accepted the anonymous login but refused to deliver the App. The
+/// App either needs a licensed account or is not available anonymously at
+/// all; retrying anonymously can never succeed, so the task must say so.
+#[derive(Debug, thiserror::Error)]
+#[error("anonymous login rejected")]
+pub struct AnonymousLoginRejected;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InstallPhase {
@@ -998,6 +1005,20 @@ fn ensure_cancel_not_requested(stop: &Option<Arc<AtomicBool>>) -> Result<()> {
     Ok(())
 }
 
+/// SteamCMD prints `No subscription` when the logged-in account has no license
+/// for the App. For an anonymous login that means the App is simply not
+/// available without owning it, which is a different problem from a network or
+/// disk failure and needs a different user action.
+fn anonymous_rejected(events: &[crate::process::ProcessEvent]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            crate::process::ProcessEvent::Error { message, .. }
+                if message.to_ascii_lowercase().contains("no subscription")
+        )
+    })
+}
+
 fn validate_install_target(path: &Path) -> Result<PathBuf> {
     let absolute = absolute(path)?;
     validate_recovery_path_shape(&absolute)?;
@@ -1048,15 +1069,22 @@ pub fn recovery_root_for_target(target_dir: &Path) -> Result<PathBuf> {
 
 const DISK_SPACE_MARGIN_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Bytes that must be free before a download starts. The existing tree stays
+/// on disk while the full new tree is written to staging, so both count; the
+/// margin covers SteamCMD's own working files and the manifest.
+fn required_free_bytes(existing: u64, estimated: Option<u64>) -> u64 {
+    existing
+        .saturating_add(estimated.unwrap_or(0))
+        .saturating_add(DISK_SPACE_MARGIN_BYTES)
+}
+
 fn ensure_disk_space(probe: &Path, target: &Path, estimated_bytes: Option<u64>) -> Result<()> {
     let Some(available) = available_disk_bytes(probe) else {
         return Ok(());
     };
     let existing = path_tree_bytes(target).unwrap_or(0);
     let estimated = estimated_bytes.unwrap_or(0);
-    let required = existing
-        .saturating_add(estimated)
-        .saturating_add(DISK_SPACE_MARGIN_BYTES);
+    let required = required_free_bytes(existing, Some(estimated));
     if available < required {
         bail!(
             "insufficient disk space: need {required} bytes free (target {existing} + download {estimated} + 1 GiB margin), available {available} bytes near {}",
@@ -1351,6 +1379,13 @@ async fn execute_staged(
     // Exit 7 is accepted only when the Job Object observed a live successor
     // and then drained it. A bare bootstrap failure remains a hard error.
     if !process.clean_success {
+        // "No subscription" after an anonymous login is not a transient
+        // failure: the App is not licensed to anonymous users and retrying
+        // with the same mode can never succeed. Surface it as its own error
+        // so the UI can tell the user to switch to an account.
+        if request.anonymous && anonymous_rejected(&process.events) {
+            return Err(AnonymousLoginRejected.into());
+        }
         bail!(
             "SteamCMD failed with exit code {} and {} error events (bootstrap handoff: {})",
             process.exit.exit_code,
@@ -2063,5 +2098,49 @@ mod tests {
         fs::write(temp.join("nested").join("two.bin"), b"123456").unwrap();
         assert_eq!(path_tree_bytes(&temp).unwrap(), 10);
         assert_eq!(path_tree_bytes(&temp.join("missing")).unwrap(), 0);
+    }
+
+    #[test]
+    fn disk_preflight_adds_existing_download_and_margin() {
+        // Both trees coexist during staging, so the requirement is a sum, not
+        // a max; an unknown download size still leaves the margin in place.
+        assert_eq!(
+            required_free_bytes(1_000, Some(2_000)),
+            3_000 + DISK_SPACE_MARGIN_BYTES
+        );
+        assert_eq!(required_free_bytes(0, None), DISK_SPACE_MARGIN_BYTES);
+        assert_eq!(
+            required_free_bytes(u64::MAX, Some(1)),
+            u64::MAX,
+            "must saturate instead of overflowing"
+        );
+    }
+
+    #[test]
+    fn anonymous_rejection_is_detected_only_from_a_subscription_error() {
+        use crate::process::{OutputSource, ProcessEvent};
+        let line = |text: &str| ProcessEvent::Line {
+            source: OutputSource::Stdout,
+            text: text.to_owned(),
+        };
+        let error = |text: &str| ProcessEvent::Error {
+            message: text.to_owned(),
+            fatal: false,
+        };
+        assert!(anonymous_rejected(&[error(
+            "ERROR! Failed to install app '730' (No subscription)"
+        )]));
+        assert!(anonymous_rejected(&[
+            line("Connecting anonymously to Steam Public...OK"),
+            error("No subscription")
+        ]));
+        // A plain failure or a success line must not be mistaken for a
+        // licensing problem, or the user would be sent to enter credentials
+        // for a network error.
+        assert!(!anonymous_rejected(&[error("Connection timed out")]));
+        assert!(!anonymous_rejected(&[line(
+            "No subscription was mentioned here"
+        )]));
+        assert!(!anonymous_rejected(&[]));
     }
 }

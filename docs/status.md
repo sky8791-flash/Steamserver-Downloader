@@ -1,6 +1,6 @@
 # 实施状态
 
-更新：2026-12-16（v0.1.7）
+更新：2026-12-17（v0.1.8）
 
 本文是“现在完成到什么程度”的权威入口。`architecture.md` 描述设计边界与约束，
 不把临时修复写成架构；`fix-history.md` 按时间倒序保留故障、根因和验证过程。
@@ -39,6 +39,43 @@
   `.github/workflows/catalog-manifest.yml`，每天从 `catalog/curated-servers.json`、
   `WindowsGSM/SteamAppInfo`、`LinuxGSM` 重建 `catalog/community-servers.json` 并提交，
   生成结果 438 条；Python 6 个用例与 `build.ps1 -Test`（208 单元 + 2 集成）通过。
+- 2026-12-17（v0.1.8）审阅修复“下载不需要动脑子”：目录 `notes` 在详情区显示
+  （游戏本体条目的提示此前从未可见）；选中条目与启动恢复时按 `loginHint` 自动切换
+  登录方式；`LoginHint::Unknown` 不再显示 `—` 而显示“登录方式待确认”；匿名登录被
+  `No subscription` 拒绝时给出“切换到 Steam 账号”的可操作提示并写入任务错误行；
+  任务失败原因写入任务行（此前只进瞬时 notice）。`cargo test` 210 单元 + 3 集成通过。
+  磁盘预检“existing + estimated”经复核是正确的（下载时旧目录与暂存同时占盘），未改，
+  仅抽出 `required_free_bytes` 并加回归单测。
+
+## 2026-12-17 审阅修复：下载体验（v0.1.8）
+
+- 现象：内置目录有 3 条 `common.type = Game` 的条目（686810 人间地狱、258550 腐蚀、
+  427520 异星工厂），`catalog.rs` 早就给它们写了 `notes` 提示，但 UI 从未绑定 `notes`，
+  用户选到它们时看不到“该条目为游戏本体”的说明。实测 App 730（CS 1.6，非专用服务器）
+  匿名下载会拉取整个游戏 66.89 GB 后才被用户发现。
+- 现象：`login-mode` 只由用户手动切换，`on_select_game` 与启动恢复都不按条目的
+  `loginHint` 同步；选了需要账号的条目仍会以匿名下载，失败原因只有一行
+  `SteamCMD failed with exit code …`。
+- 改动：
+  - `ui/main.slint`：`GameItem.note` 字段；详情区新增 `selected-note` 单行 Hint（16px，
+    elide，避免把“登录方式”分段控件挤出可视区）。
+  - `src/app.rs`：`update_selection` 写 `selected-note`；新增 `sync_login_mode(ui, hint)`
+    并在 `update_selection` 里调用（覆盖列表点击与启动恢复两条路径）；手动 App ID 显式
+    回到匿名；`BackendEvent::Finished` 增加 `anonymous_rejected` 标志；`finish()` 在
+    `Failed` 时用 `queue.fail` 把原因写进任务行；`on_select_game` 内联逻辑删除。
+  - `src/installer.rs`：新增 `AnonymousLoginRejected` 错误类型与 `anonymous_rejected()`
+    识别（仅当匿名任务且 `ProcessEvent::Error` 文本含 `no subscription`）；
+    `required_free_bytes()` 抽出并加单测。
+  - `src/i18n.rs`：新增 `task.login_unknown`、`error.anonymous_rejected`（zh/en）。
+  - `examples/fake_steamcmd.rs`：`FAKE_STEAMCMD_ANONYMOUS_REJECTED` 模式。
+  - `tests/install_integration.rs`：`no_subscription_is_labelled_by_login_mode`
+    （匿名 → `AnonymousLoginRejected`；账号 → 不被误判），用 `tokio::sync::Mutex`
+    串行化 `FAKE_STEAMCMD_*` 环境变量。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --offline --all-targets -- -D warnings`、
+  `cargo test --offline`（210 单元 + 3 集成）全部通过；`cargo build --offline --release`。
+  真机窗口：选中异星工厂显示 note 且“登录方式”完整可见；`loginHint: account` 的自定义
+  条目启动恢复后自动切到“Steam 账号”；真实点击“开始下载”后 `tasks.json` 的 `error` 为
+  `该服务端不允许匿名下载。请把登录方式切换为「Steam 账号」，输入账号信息后新建任务。`
 
 ## 2026-12-16 推荐目录源自动生成（GitHub Action）
 
