@@ -116,8 +116,8 @@ Get-Content "$($zip.FullName).sha256"
 | 中断恢复 | 使用恢复 journal 记录切换阶段；根据磁盘状态提供可执行动作，并明确展示每个动作的后果 |
 | 日志与诊断 | 每个任务提供独立日志；应用日志支持滚动、保留策略和敏感信息脱敏；可导出诊断 JSON |
 | 桌面体验 | 下载、任务、设置三页布局；中英文切换；窗口尺寸、最大化、上次页面和上次服务端持久化；原生 Windows 托盘 |
-| 程序更新 | 支持稳定版和预览版通道；查询 GitHub Release，流式下载并校验 SHA-256；更新助手支持健康检查和失败回滚 |
-| 网络设置 | 可配置 HTTP/HTTPS 代理，用于版本元数据、SteamCMD 引导包和程序更新请求，并可在设置页测试连接 |
+| 程序更新 | 支持稳定版和预览版通道；检查 GitHub Release，下载可暂停/继续（HTTP Range 续传）并校验 SHA-256；更新助手支持健康检查和失败回滚 |
+| 网络设置 | 可配置 HTTP/HTTPS 代理（留空使用 Windows 系统代理），用于目录源、版本元数据、SteamCMD 下载和程序更新请求，并可在设置页测试连接 |
 
 ### 目录源清单格式
 
@@ -270,6 +270,22 @@ Windows 网络环境准备的依赖引导工具，不应视为所有开发环境
 
 ZIP 内包含主程序、README、GPLv3 许可证、第三方声明和 `SHA256SUMS.txt`。
 
+### 收尾清理
+
+发布打包完成后运行：
+
+```powershell
+.\scripts\clean.ps1
+```
+
+脚本执行 `cargo clean` 删除 `target\` 下的构建中间产物，并清理 `%TEMP%\steamserver-downloader-probe`
+里的探针遗留目录和 `scripts\__pycache__`。`cargo clean` 会一并删除 `target\release`，
+所以它必须放在 `package-release.ps1` 之后，不要提前跑。
+
+真实下载探针（`examples\download_probe.rs`）默认把下载内容放在
+`%TEMP%\steamserver-downloader-probe\app-<app-id>`，进程退出时自动删除本次创建的目录；
+需要保留现场排查时设置 `DOWNLOAD_PROBE_KEEP=1`。
+
 ## 验证与质量
 
 提交改动前建议运行：
@@ -290,10 +306,11 @@ GitHub Actions 会在 Windows 上自动执行：
 5. `scripts/package-release.ps1`
 6. 上传 ZIP 与 SHA-256 构建产物
 
-已有真机记录包括匿名下载、停止 SteamCMD 进程树、Release ZIP 首启、恢复面板取消不改盘、
-GitHub Release 资产查询/下载/校验，以及更新助手失败回滚。
-账号登录与 Steam Guard、私有 Beta、干净 Windows 运行库、普通桌面托盘菜单、
-成功替换 EXE 的端到端升级等仍需进一步真机验收。
+已实测的记录包括匿名下载与停止进程树、Release ZIP 首启、恢复面板取消不改盘、1 万行日志交互、
+真实 GitHub Release 升级两次（含 EXE 替换、ready 健康检查、配置与收藏保留）以及健康检查
+失败回滚；2026-12-17 还实测了更新检查/下载/暂停/续传与代理测试弹窗。账号登录与 Steam Guard、
+私有 Beta、干净 Windows 运行库、普通桌面会话的托盘菜单、中文输入法，以及更新时配置冲突与
+异常退出后的恢复仍需进一步真机验收。
 
 需要驱动真实窗口时，可以用 `scripts/slint-probe.ps1` 启动 `target/` 下的临时副本，
 按客户端坐标发送 hover/click 并截图：
@@ -309,36 +326,35 @@ pwsh -File scripts/slint-probe.ps1 `
 `CopyFromScreen` 只能截取屏幕可见区域，因此不适合 CI；也不要把 `-ExePath` 指向正在使用的
 `data/` 目录。
 
-历史验收范围和证据口径见
-[docs/status.md](https://github.com/sky8791-flash/Steamserver-Downloader/blob/main/docs/status.md)。
-该文档记录的是阶段性状态，
-不应替代当前版本的发布说明和实际使用结果。
-
 ## 项目结构
 
 ```text
 Steamserver-Downloader/
 ├─ src/
-│  ├─ app.rs              Slint 事件桥、命令处理与应用装配
-│  ├─ catalog.rs          服务端目录、搜索、筛选与元数据缓存
-│  ├─ config.rs           设置、便携路径与持久化
-│  ├─ tasks.rs            任务状态机与队列
-│  ├─ steamcmd.rs         SteamCMD 下载、脚本与输出事件
-│  ├─ steamapi.rs         公共 App 信息与下载体积解析
-│  ├─ process.rs          Windows 进程树、Job Object 与输出解析
-│  ├─ installer.rs        暂存安装、校验、切换与恢复
-│  ├─ credentials.rs      Windows DPAPI 凭据
-│  ├─ updater.rs          GitHub Release 更新与回滚
-│  ├─ diagnostics.rs      诊断信息收集与导出
-│  ├─ logging.rs          日志滚动、保留与脱敏
-│  ├─ i18n.rs             中英文与外部语言包
-│  ├─ shell.rs            Windows 文件与目录对话框
-│  └─ tray.rs             原生 Windows 托盘
+│  ├─ main.rs            单实例、更新助手 CLI 分发与启动入口
+│  ├─ lib.rs             模块导出与版本常量
+│  ├─ app.rs             Slint 事件桥、命令处理与应用装配
+│  ├─ app_worker.rs      排队任务的后台执行
+│  ├─ catalog.rs         服务端目录、搜索、筛选、目录源与元数据缓存
+│  ├─ catalog_source.rs  目录源 HTTPS 拉取
+│  ├─ config.rs          设置、便携路径与持久化
+│  ├─ tasks.rs           任务状态机与队列
+│  ├─ steamcmd.rs        SteamCMD 下载、脚本与输出事件
+│  ├─ steamapi.rs        公共 App 信息与下载体积解析
+│  ├─ process.rs         Windows 进程树、Job Object 与输出解析
+│  ├─ installer.rs       暂存安装、校验、切换与恢复
+│  ├─ credentials.rs     Windows DPAPI 凭据
+│  ├─ updater.rs         GitHub Release 更新与回滚
+│  ├─ diagnostics.rs     诊断信息收集与导出
+│  ├─ logging.rs         日志滚动、保留与脱敏
+│  ├─ i18n.rs            中英文与外部语言包
+│  ├─ fsutil.rs          崩溃安全的原子替换
+│  ├─ shell.rs           Windows 文件与目录对话框
+│  └─ tray.rs            原生 Windows 托盘
 ├─ ui/main.slint          界面与交互布局
-├─ examples/              下载、更新、恢复和布局探针
-├─ scripts/               依赖引导、发布打包、图标与窗口探针脚本
+├─ examples/              下载、更新、恢复、shell 与布局探针
+├─ scripts/               依赖引导、发布打包、收尾清理、签名、目录源生成、图标与窗口探针脚本
 ├─ assets/                应用图标与预览资源
-├─ docs/status.md         阶段性实施与验收记录
 ├─ build.ps1              Windows 构建与测试入口
 ├─ Cargo.toml             Rust 工程配置
 └─ THIRD-PARTY-NOTICES.md 第三方组件与许可说明
@@ -351,7 +367,7 @@ Steamserver-Downloader/
 - 内置目录是手工维护的离线种子，不保证条目永久有效或始终允许匿名下载。
 - Windows 下载体积来自公共元数据，可能是范围或估算值，实际大小以 SteamCMD 下载结果为准。
 - SteamCMD 账号登录、Steam Guard 和私有 Beta 已实现，但仍缺少完整的真机交互验收。
-- 自动更新已验证查询、下载、校验和失败回滚；成功替换 EXE 的完整升级链路仍需在后续版本实测。
+- 自动更新已验证查询、下载、校验、EXE 替换、健康检查与失败回滚；更新时遇到受保护文件内容不同、异常退出后的恢复仍需真实样本验证。
 - 当前 EXE 依赖 Windows 运行库；在没有开发工具的干净 Windows 环境中是否可直接运行仍需验证。
 
 ## 常见问题
