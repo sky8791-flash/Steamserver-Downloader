@@ -9,6 +9,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use chrono::{SecondsFormat, Utc};
@@ -70,6 +72,8 @@ pub enum UpdateError {
     Helper(String),
     #[error("update helper process could not be launched: {0}")]
     HelperLaunch(io::Error),
+    #[error("update download paused")]
+    Paused,
 }
 
 /// Repository coordinates accepted as `owner/repo`.
@@ -317,7 +321,7 @@ impl GitHubClient {
         release: &Release,
         data_dir: &Path,
     ) -> Result<DownloadedRelease, UpdateError> {
-        download_and_verify(self, release, data_dir, None).await
+        download_and_verify(self, release, data_dir, None, None).await
     }
 }
 
@@ -333,11 +337,38 @@ pub struct DownloadedRelease {
 /// Progress callback is synchronous and must remain lightweight.
 pub type DownloadProgress<'a> = dyn Fn(u64, u64) + Send + Sync + 'a;
 
+/// Pause switch shared between the UI and a running download. The download
+/// checks it between chunks, stops reading, and keeps the partial file so a
+/// later attempt can continue with an HTTP range request.
+#[derive(Debug, Clone, Default)]
+pub struct DownloadGate {
+    paused: Arc<AtomicBool>,
+}
+
+impl DownloadGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+    }
+
+    pub fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+}
+
 pub async fn download_and_verify(
     client: &GitHubClient,
     release: &Release,
     data_dir: &Path,
     progress: Option<&DownloadProgress<'_>>,
+    gate: Option<&DownloadGate>,
 ) -> Result<DownloadedRelease, UpdateError> {
     let asset = release.windows_exe().ok_or(UpdateError::MissingAsset)?;
     let expected = expected_checksum(client, release, asset).await?;
@@ -347,35 +378,24 @@ pub async fn download_and_verify(
         .as_deref()
         .filter(|url| !url.is_empty())
         .unwrap_or(&asset.browser_download_url);
-    let response = client
-        .http
-        .get(download_url)
-        .header("Accept", "application/octet-stream")
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        return Err(UpdateError::GitHub {
-            status: response.status().as_u16(),
-            message: "release asset download failed".into(),
-        });
-    }
-    let mut stream = response.bytes_stream();
     let target_dir = data_dir
         .join("updates")
         .join(safe_component(&release.tag_name)?);
     fs::create_dir_all(&target_dir)?;
-    let temporary = target_dir.join(format!(
-        ".{}.{}.part",
-        safe_component(&asset.name)?,
-        uuid::Uuid::new_v4()
-    ));
+    // A stable name so a paused or interrupted download can be resumed by a
+    // later attempt; the in-flight guard in the UI allows only one at a time.
+    let temporary = target_dir.join(format!(".{}.part", safe_component(&asset.name)?));
     let target = target_dir.join(safe_component(&asset.name)?);
-    let result =
-        stream_to_hashed_file(&mut stream, &temporary, &expected, asset.size, progress).await;
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
+    download_with_resume(
+        client,
+        download_url,
+        &temporary,
+        &expected,
+        asset.size,
+        progress,
+        gate,
+    )
+    .await?;
     replace_existing_file(&temporary, &target)?;
     let size = fs::metadata(&target)?.len();
     Ok(DownloadedRelease {
@@ -385,6 +405,117 @@ pub async fn download_and_verify(
         sha256: expected,
         size,
     })
+}
+
+/// Stream the asset into `temporary`, resuming from whatever complete bytes
+/// are already on disk. A stale partial that no longer matches the checksum is
+/// discarded once and retried from scratch. Pausing keeps the partial file.
+async fn download_with_resume(
+    client: &GitHubClient,
+    download_url: &str,
+    temporary: &Path,
+    expected: &str,
+    expected_size: u64,
+    progress: Option<&DownloadProgress<'_>>,
+    gate: Option<&DownloadGate>,
+) -> Result<(), UpdateError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let existing = match fs::metadata(temporary) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        let existing = if existing > expected_size && expected_size > 0 {
+            let _ = fs::remove_file(temporary);
+            0
+        } else {
+            existing
+        };
+        let mut request = client
+            .http
+            .get(download_url)
+            .header("Accept", "application/octet-stream");
+        if existing > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={existing}-"));
+        }
+        let response = request.send().await?;
+        let status = response.status();
+        let resume_from = if existing > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+            existing
+        } else if existing > 0
+            && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            && existing == expected_size
+        {
+            // The partial file already holds the whole asset; verify it as-is.
+            match verify_existing_file(temporary, expected, expected_size) {
+                Ok(()) => return Ok(()),
+                Err(_) => {
+                    let _ = fs::remove_file(temporary);
+                    continue;
+                }
+            }
+        } else if status.is_success() {
+            // 200: a fresh download, or the server ignored the range header.
+            0
+        } else {
+            return Err(UpdateError::GitHub {
+                status: status.as_u16(),
+                message: "release asset download failed".into(),
+            });
+        };
+        if resume_from == 0 && existing > 0 {
+            let _ = fs::remove_file(temporary);
+        }
+        let mut stream = response.bytes_stream();
+        let result = stream_to_hashed_file_inner(
+            &mut stream,
+            temporary,
+            expected,
+            expected_size,
+            progress,
+            gate,
+            resume_from,
+        )
+        .await;
+        match result {
+            Ok(()) => return Ok(()),
+            Err(UpdateError::Paused) => return Err(UpdateError::Paused),
+            Err(error) => {
+                if attempt == 1 && resume_from > 0 {
+                    // A resumed file that does not verify is stale; retry once
+                    // from zero before reporting the failure.
+                    let _ = fs::remove_file(temporary);
+                    continue;
+                }
+                let _ = fs::remove_file(temporary);
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn verify_existing_file(
+    path: &Path,
+    expected_sha256: &str,
+    expected_size: u64,
+) -> Result<(), UpdateError> {
+    let bytes = fs::read(path)?;
+    if expected_size != 0 && bytes.len() as u64 != expected_size {
+        return Err(UpdateError::ChecksumMismatch {
+            expected: expected_sha256.into(),
+            actual: format!("asset size {}, expected {expected_size}", bytes.len()),
+        });
+    }
+    let actual = hex_lower(&Sha256::digest(&bytes));
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(UpdateError::ChecksumMismatch {
+            expected: expected_sha256.into(),
+            actual,
+        });
+    }
+    Ok(())
 }
 
 async fn expected_checksum(
@@ -465,6 +596,7 @@ async fn read_limited_text(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+#[cfg(test)]
 async fn stream_to_hashed_file<S, B>(
     stream: &mut S,
     path: &Path,
@@ -476,8 +608,16 @@ where
     S: futures_util::Stream<Item = reqwest::Result<B>> + Unpin,
     B: AsRef<[u8]>,
 {
-    let result =
-        stream_to_hashed_file_inner(stream, path, expected_sha256, expected_size, progress).await;
+    let result = stream_to_hashed_file_inner(
+        stream,
+        path,
+        expected_sha256,
+        expected_size,
+        progress,
+        None,
+        0,
+    )
+    .await;
     if result.is_err() {
         // Unverified bytes are never left behind: a checksum or I/O failure
         // removes the file so a later step cannot accidentally publish it.
@@ -492,23 +632,53 @@ async fn stream_to_hashed_file_inner<S, B>(
     expected_sha256: &str,
     expected_size: u64,
     progress: Option<&DownloadProgress<'_>>,
+    gate: Option<&DownloadGate>,
+    resume_from: u64,
 ) -> Result<(), UpdateError>
 where
     S: futures_util::Stream<Item = reqwest::Result<B>> + Unpin,
     B: AsRef<[u8]>,
 {
-    // The caller supplies a fresh temporary path, but writing must still work
-    // when an equivalent path already exists (retry, or a test reusing the
-    // destination), so the file is truncated rather than required to be new.
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
+    // `resume_from == 0` starts a fresh file and truncates whatever was there;
+    // a positive value appends to the bytes already on disk, which are hashed
+    // first so the final checksum still covers the whole asset.
     let mut hasher = Sha256::new();
-    let mut written = 0u64;
+    let mut written = resume_from;
+    let mut file = if resume_from == 0 {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?
+    } else {
+        let mut existing = File::open(path)?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut hashed = 0u64;
+        loop {
+            let count = io::Read::read(&mut existing, &mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+            hashed += count as u64;
+        }
+        if hashed != resume_from {
+            return Err(UpdateError::ChecksumMismatch {
+                expected: expected_sha256.into(),
+                actual: format!("partial file has {hashed} bytes, expected {resume_from}"),
+            });
+        }
+        drop(existing);
+        OpenOptions::new().append(true).open(path)?
+    };
     let mut last_report = std::time::Instant::now();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        if gate.is_some_and(DownloadGate::is_paused) {
+            return Err(UpdateError::Paused);
+        }
+        let Some(chunk) = stream.next().await else {
+            break;
+        };
         let chunk = chunk?;
         let chunk = chunk.as_ref();
         if expected_size != 0 && written + chunk.len() as u64 > expected_size {
@@ -1688,6 +1858,217 @@ mod tests {
     }
 
     #[test]
+    fn paused_stream_keeps_partial_bytes_and_resumes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let dir = test_dir();
+            let output = dir.join("app.exe");
+            let expected = hex_lower(&Sha256::digest(b"abcde"));
+            let gate = DownloadGate::new();
+            let gate_for_stream = gate.clone();
+            let mut pause_after_first = true;
+            let mut stream = futures_util::stream::iter(vec![
+                Ok::<Vec<u8>, reqwest::Error>(b"ab".to_vec()),
+                Ok(b"cde".to_vec()),
+            ])
+            .map(move |chunk| {
+                if pause_after_first {
+                    pause_after_first = false;
+                    gate_for_stream.pause();
+                }
+                chunk
+            });
+            let result = stream_to_hashed_file_inner(
+                &mut stream,
+                &output,
+                &expected,
+                5,
+                None,
+                Some(&gate),
+                0,
+            )
+            .await;
+            assert!(matches!(result, Err(UpdateError::Paused)));
+            assert_eq!(fs::read(&output).unwrap(), b"ab");
+
+            gate.resume();
+            let partial = fs::metadata(&output).unwrap().len();
+            let mut remaining =
+                futures_util::stream::iter(vec![Ok::<Vec<u8>, reqwest::Error>(b"cde".to_vec())]);
+            stream_to_hashed_file_inner(
+                &mut remaining,
+                &output,
+                &expected,
+                5,
+                None,
+                Some(&gate),
+                partial,
+            )
+            .await
+            .unwrap();
+            assert_eq!(fs::read(&output).unwrap(), b"abcde");
+        });
+    }
+
+    type RangeServer = (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        std::thread::JoinHandle<()>,
+    );
+
+    fn spawn_range_server(asset_bytes: Vec<u8>, request_count: usize) -> RangeServer {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let asset_hash = hex_lower(&Sha256::digest(&asset_bytes));
+        let mut release = release_json();
+        release["assets"][0]["browser_download_url"] =
+            serde_json::json!(format!("http://{address}/app.exe"));
+        release["assets"][0]["url"] =
+            serde_json::json!(format!("http://{address}/api-asset/app.exe"));
+        release["assets"][0]["size"] = serde_json::json!(asset_bytes.len());
+        release["assets"][1]["browser_download_url"] =
+            serde_json::json!(format!("http://{address}/SHA256SUMS.txt"));
+        release["assets"][1]["url"] =
+            serde_json::json!(format!("http://{address}/api-asset/SHA256SUMS.txt"));
+        let release_body = serde_json::to_vec(&release).unwrap();
+        let checksum_body =
+            format!("{asset_hash}  Steamserver-Downloader-win-x64.exe\r\n").into_bytes();
+        let ranges = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ranges_for_server = ranges.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..request_count {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0u8; 4096];
+                let count = stream.read(&mut request).unwrap();
+                let request = String::from_utf8_lossy(&request[..count]).into_owned();
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let range = request
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|line| {
+                        line.split_once(':')
+                            .map(|(_, value)| value.trim().to_string())
+                    });
+                if path == "/api-asset/app.exe" {
+                    ranges_for_server.lock().unwrap().push(range.clone());
+                    let start = range
+                        .as_deref()
+                        .and_then(|value| value.strip_prefix("bytes="))
+                        .and_then(|value| value.split('-').next())
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if start > 0 && start < asset_bytes.len() {
+                        let body = &asset_bytes[start..];
+                        write!(
+                            stream,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            asset_bytes.len() - 1,
+                            asset_bytes.len(),
+                            body.len()
+                        )
+                        .unwrap();
+                        stream.write_all(body).unwrap();
+                    } else {
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            asset_bytes.len()
+                        )
+                        .unwrap();
+                        stream.write_all(&asset_bytes).unwrap();
+                    }
+                } else {
+                    let (content_type, body) = if path.ends_with("/releases/latest") {
+                        ("application/json", release_body.clone())
+                    } else if path == "/api-asset/SHA256SUMS.txt" {
+                        ("text/plain", checksum_body.clone())
+                    } else {
+                        panic!("unexpected request path: {path}");
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&body).unwrap();
+                }
+            }
+        });
+        (address, ranges, server)
+    }
+
+    #[test]
+    fn partial_download_resumes_with_an_http_range_request() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let asset_bytes: Vec<u8> = (0..200_000u32).map(|value| (value % 251) as u8).collect();
+        let (address, ranges, server) = spawn_range_server(asset_bytes.clone(), 3);
+        runtime.block_on(async {
+            let dir = test_dir();
+            let client =
+                GitHubClient::with_api_base("owner/repo", &format!("http://{address}/api"))
+                    .unwrap();
+            let release = client.latest_release().await.unwrap();
+            let partial = dir
+                .join("updates")
+                .join("v0.2.0")
+                .join(".Steamserver-Downloader-win-x64.exe.part");
+            fs::create_dir_all(partial.parent().unwrap()).unwrap();
+            fs::write(&partial, &asset_bytes[..50_000]).unwrap();
+            let downloaded = download_and_verify(&client, &release, &dir, None, None)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&downloaded.path).unwrap(), asset_bytes);
+            assert!(!partial.exists(), "the part file is renamed into place");
+        });
+        server.join().unwrap();
+        assert_eq!(
+            ranges.lock().unwrap().as_slice(),
+            &[Some("bytes=50000-".to_string())]
+        );
+    }
+
+    #[test]
+    fn stale_partial_download_restarts_from_zero_once() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let asset_bytes: Vec<u8> = (0..120_000u32).map(|value| (value % 241) as u8).collect();
+        let (address, ranges, server) = spawn_range_server(asset_bytes.clone(), 4);
+        runtime.block_on(async {
+            let dir = test_dir();
+            let client =
+                GitHubClient::with_api_base("owner/repo", &format!("http://{address}/api"))
+                    .unwrap();
+            let release = client.latest_release().await.unwrap();
+            let partial = dir
+                .join("updates")
+                .join("v0.2.0")
+                .join(".Steamserver-Downloader-win-x64.exe.part");
+            fs::create_dir_all(partial.parent().unwrap()).unwrap();
+            fs::write(&partial, vec![0xABu8; 50_000]).unwrap();
+            let downloaded = download_and_verify(&client, &release, &dir, None, None)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&downloaded.path).unwrap(), asset_bytes);
+        });
+        server.join().unwrap();
+        let seen = ranges.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "one resumed attempt, then a fresh one");
+        assert_eq!(seen[0].as_deref(), Some("bytes=50000-"));
+        assert_eq!(seen[1], None);
+    }
+
+    #[test]
     fn local_release_api_downloads_and_verifies_asset() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -1751,7 +2132,7 @@ mod tests {
                 GitHubClient::with_api_base("owner/repo", &format!("http://{address}/api"))
                     .unwrap();
             let release = client.latest_release().await.unwrap();
-            let downloaded = download_and_verify(&client, &release, &dir, None)
+            let downloaded = download_and_verify(&client, &release, &dir, None, None)
                 .await
                 .unwrap();
             assert_eq!(downloaded.release.tag_name, "v0.2.0");

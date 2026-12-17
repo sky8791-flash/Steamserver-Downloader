@@ -101,6 +101,9 @@ enum Command {
     CheckUpdates {
         download: bool,
     },
+    /// Stop the running update download between chunks; the partial file stays
+    /// on disk so `CheckUpdates { download: true }` resumes it.
+    PauseUpdateDownload,
     PersistSettings,
     Quit,
 }
@@ -148,15 +151,36 @@ enum BackendEvent {
         id: String,
         outcome: std::result::Result<SourceUpdate, SourceError>,
     },
-    Updates(String),
-    UpdateStatus(String),
+    /// A version check is running.
+    UpdateChecking,
+    /// A newer release was found and the download option may be offered.
+    UpdateAvailable {
+        version: String,
+    },
+    /// The channel has nothing newer than the running build.
+    UpToDate {
+        version: String,
+    },
+    /// The verified download started streaming the asset.
+    UpdateDownloading,
+    /// The asset finished streaming and its checksum is being verified.
+    UpdateVerifying,
     UpdateProgress {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    /// The operator paused the download; `downloaded` is what stays on disk.
+    UpdatePaused {
         downloaded: u64,
         total: Option<u64>,
     },
     /// A background update check failed; this is informational and must not turn
     /// the task status bar into an error.
     UpdateCheckFailed(String),
+    /// The proxy test finished; the result is shown in its own dialog.
+    ProxyTested {
+        message: String,
+    },
     /// A verified update asset is on disk; the helper must replace the EXE after
     /// this process exits.
     UpdateReady {
@@ -172,6 +196,17 @@ enum BackendEvent {
     /// An account task is waiting for the operator to acknowledge that the
     /// desktop Steam client may be signed out by SteamCMD.
     SteamConflict,
+}
+
+/// Result of one version check or download pass, produced off the UI thread.
+enum UpdateOutcome {
+    UpToDate(String),
+    Available(String),
+    Ready {
+        version: String,
+        path: PathBuf,
+        session_path: PathBuf,
+    },
 }
 
 #[derive(Clone)]
@@ -225,6 +260,8 @@ struct AppState {
     /// A download-and-verify pass is already running. Clicking the button again
     /// must not start a second download or write a second update session.
     update_check_in_flight: bool,
+    /// Pause switch for the running update download, if any.
+    update_download_gate: Option<crate::updater::DownloadGate>,
     /// URL and name of a source waiting for the one-time third-party notice.
     pending_source_add: Option<(String, String)>,
 }
@@ -355,6 +392,7 @@ impl AppState {
             staged_update: None,
             pending_update_after_tasks: false,
             update_check_in_flight: false,
+            update_download_gate: None,
             pending_source_add: None,
         };
         state.offer_recommended_source();
@@ -928,13 +966,11 @@ impl AppState {
                             })
                         });
                     let event = match result {
-                        Ok(_) => BackendEvent::Notice {
+                        Ok(_) => BackendEvent::ProxyTested {
                             message: success_text,
-                            error: false,
                         },
-                        Err(error) => BackendEvent::Notice {
+                        Err(error) => BackendEvent::ProxyTested {
                             message: format!("{failure_prefix}: {error:#}"),
-                            error: true,
                         },
                     };
                     let _ = tx.send(event);
@@ -986,88 +1022,106 @@ impl AppState {
                 let download = download_requested;
                 let data_dir = self.paths.data_dir();
                 let exe = std::env::current_exe()?;
-                let checking_text = self.i18n.t("update.checking").to_string();
-                let downloading_text = self.i18n.t("update.downloading").to_string();
-                let verifying_text = self.i18n.t("update.verifying").to_string();
+                let gate = if download {
+                    let gate = crate::updater::DownloadGate::new();
+                    self.update_download_gate = Some(gate.clone());
+                    Some(gate)
+                } else {
+                    None
+                };
                 if download {
-                    let _ = tx.send(BackendEvent::UpdateStatus(checking_text));
+                    let _ = tx.send(BackendEvent::UpdateDownloading);
+                } else {
+                    let _ = tx.send(BackendEvent::UpdateChecking);
                 }
                 std::thread::spawn(move || {
-                    let status_tx = tx.clone();
                     let progress_tx = tx.clone();
+                    let status_tx = tx.clone();
                     let last_percent = Arc::new(Mutex::new(None::<u64>));
-                    let result = Runtime::new()
-                        .context("failed to create Tokio runtime")
-                        .and_then(|runtime| {
-                            runtime.block_on(async {
-                                let client =
-                                    GitHubClient::with_proxy(repository, proxy_url.as_deref())
-                                        .map_err(|error| anyhow::anyhow!("{error}"))?;
-                                let release = client
-                                    .release_for_channel(channel)
-                                    .await
-                                    .map_err(|error| anyhow::anyhow!("{error}"))?;
-                                if !download {
-                                    return Ok((release.tag_name, None));
+                    let last_progress = Arc::new(Mutex::new((0u64, None::<u64>)));
+                    let last_progress_for_callback = last_progress.clone();
+                    let result = (move || -> std::result::Result<UpdateOutcome, crate::updater::UpdateError> {
+                        let runtime =
+                            Runtime::new().map_err(crate::updater::UpdateError::Io)?;
+                        runtime.block_on(async {
+                            let client =
+                                GitHubClient::with_proxy(repository, proxy_url.as_deref())?;
+                            let release = client.release_for_channel(channel).await?;
+                            if !release.version_is_newer(VERSION)? {
+                                return Ok(UpdateOutcome::UpToDate(release.tag_name));
+                            }
+                            if !download {
+                                return Ok(UpdateOutcome::Available(release.tag_name));
+                            }
+                            let _ = status_tx.send(BackendEvent::UpdateDownloading);
+                            // A download without a verified checksum, an
+                            // atomic replacement and a helper hand-off would
+                            // corrupt the running EXE, so it is prepared here
+                            // and only published by the helper process.
+                            let progress = move |done: u64, total: u64| {
+                                let total = (total > 0).then_some(total);
+                                if let Ok(mut last) = last_progress_for_callback.lock() {
+                                    *last = (done, total);
                                 }
-                                let _ = status_tx
-                                    .send(BackendEvent::UpdateStatus(downloading_text.clone()));
-                                // A download without a verified checksum, an
-                                // atomic replacement and a helper hand-off would
-                                // corrupt the running EXE, so it is prepared here
-                                // and only published by the helper process.
-                                let progress = move |done: u64, total: u64| {
-                                    let total = (total > 0).then_some(total);
-                                    let percent =
-                                        total.map(|total| done.saturating_mul(100) / total.max(1));
-                                    let publish = last_percent
-                                        .lock()
-                                        .map(|mut last| {
-                                            let changed = *last != percent;
-                                            *last = percent;
-                                            changed
-                                        })
-                                        .unwrap_or(false);
-                                    if publish {
-                                        let _ = progress_tx.send(BackendEvent::UpdateProgress {
-                                            downloaded: done,
-                                            total,
-                                        });
-                                    }
-                                };
-                                let downloaded = crate::updater::download_and_verify(
-                                    &client,
-                                    &release,
-                                    &data_dir,
-                                    Some(&progress),
-                                )
-                                .await
-                                .map_err(|error| anyhow::anyhow!("{error}"))?;
-                                let _ = status_tx
-                                    .send(BackendEvent::UpdateStatus(verifying_text.clone()));
-                                let mut session = crate::updater::UpdateSession::new(
-                                    &data_dir,
-                                    &downloaded,
-                                    &exe,
-                                )
-                                .map_err(|error| anyhow::anyhow!("{error}"))?;
-                                let store = crate::updater::SessionStore::new(&data_dir);
-                                store
-                                    .save(&session)
-                                    .map_err(|error| anyhow::anyhow!("{error}"))?;
-                                session.touch();
-                                Ok((release.tag_name, Some(downloaded.path)))
+                                let percent =
+                                    total.map(|total| done.saturating_mul(100) / total.max(1));
+                                let publish = last_percent
+                                    .lock()
+                                    .map(|mut last| {
+                                        let changed = *last != percent;
+                                        *last = percent;
+                                        changed
+                                    })
+                                    .unwrap_or(false);
+                                if publish {
+                                    let _ = progress_tx.send(BackendEvent::UpdateProgress {
+                                        downloaded: done,
+                                        total,
+                                    });
+                                }
+                            };
+                            let downloaded = crate::updater::download_and_verify(
+                                &client,
+                                &release,
+                                &data_dir,
+                                Some(&progress),
+                                gate.as_ref(),
+                            )
+                            .await?;
+                            let _ = status_tx.send(BackendEvent::UpdateVerifying);
+                            let mut session =
+                                crate::updater::UpdateSession::new(&data_dir, &downloaded, &exe)?;
+                            let store = crate::updater::SessionStore::new(&data_dir);
+                            store.save(&session)?;
+                            session.touch();
+                            Ok(UpdateOutcome::Ready {
+                                version: release.tag_name,
+                                path: downloaded.path,
+                                session_path: store.path().to_path_buf(),
                             })
-                        });
+                        })
+                    })();
                     let event = match result {
-                        Ok((version, None)) => BackendEvent::Updates(version),
-                        Ok((version, Some(path))) => BackendEvent::UpdateReady {
+                        Ok(UpdateOutcome::UpToDate(version)) => BackendEvent::UpToDate { version },
+                        Ok(UpdateOutcome::Available(version)) => {
+                            BackendEvent::UpdateAvailable { version }
+                        }
+                        Ok(UpdateOutcome::Ready {
                             version,
                             path,
-                            session_path: crate::updater::SessionStore::new(&data_dir)
-                                .path()
-                                .to_path_buf(),
+                            session_path,
+                        }) => BackendEvent::UpdateReady {
+                            version,
+                            path,
+                            session_path,
                         },
+                        Err(crate::updater::UpdateError::Paused) => {
+                            let (downloaded, total) = last_progress
+                                .lock()
+                                .map(|progress| *progress)
+                                .unwrap_or((0, None));
+                            BackendEvent::UpdatePaused { downloaded, total }
+                        }
                         // A failed update check is background information, not a
                         // failed user action: it must not repaint the task status
                         // bar as an error, and a raw API body must not be dumped
@@ -1081,6 +1135,11 @@ impl AppState {
                         let _ = tx.send(BackendEvent::UpdateCheckSettled);
                     }
                 });
+            }
+            Command::PauseUpdateDownload => {
+                if let Some(gate) = &self.update_download_gate {
+                    gate.pause();
+                }
             }
             Command::PersistSettings => {
                 self.persist_settings()?;
@@ -1590,6 +1649,7 @@ fn localized_text(i18n: &I18n) -> UiText {
         proxy_placeholder: text("settings.proxy_placeholder"),
         proxy_hint: text("settings.proxy_hint"),
         test_proxy: text("action.test_proxy"),
+        testing_proxy: text("action.testing_proxy"),
         clear_catalog_cache: text("action.clear_catalog_cache"),
 
         account_credentials: text("settings.account_credentials"),
@@ -1611,7 +1671,11 @@ fn localized_text(i18n: &I18n) -> UiText {
         update_channel: text("settings.update_channel"),
         stable: text("settings.channel.stable"),
         preview: text("settings.channel.preview"),
-        install_update: text("action.install_update"),
+        check_updates: text("action.check_updates"),
+        checking_updates: text("action.checking_updates"),
+        download_update: text("action.download_update"),
+        pause_update: text("action.pause_update"),
+        resume_update: text("action.resume_update"),
         quit_and_install_update: text("action.quit_and_install_update"),
         update_confirm_title: text("update.confirm_title"),
         update_confirm_body: text("update.confirm_body"),
@@ -2885,16 +2949,69 @@ pub fn run() -> Result<()> {
                         }
                         state.touch();
                     }
-                    BackendEvent::Updates(version) => {
-                        let text = state
-                            .i18n
-                            .format("notice.latest_release", &[("version", &version)]);
+                    BackendEvent::UpdateChecking => {
+                        ui.set_update_checking(true);
+                        ui.set_update_downloading(false);
+                        ui.set_update_paused(false);
+                        ui.set_updater_progress(0.0);
+                        ui.set_updater_state(state.i18n.t("update.checking").into());
+                    }
+                    BackendEvent::UpdateAvailable { version } => {
+                        let current = format!("v{VERSION}");
+                        let text = state.i18n.format(
+                            "update.available",
+                            &[("version", &version), ("current", &current)],
+                        );
+                        ui.set_update_checking(false);
+                        ui.set_update_available(true);
+                        ui.set_update_version(version.into());
                         ui.set_updater_progress(0.0);
                         ui.set_updater_state(text.as_str().into());
                         ui.set_notice(text.into());
                     }
-                    BackendEvent::UpdateStatus(status) => {
-                        ui.set_updater_state(status.into());
+                    BackendEvent::UpToDate { version } => {
+                        let text = state
+                            .i18n
+                            .format("update.up_to_date", &[("version", &version)]);
+                        ui.set_update_checking(false);
+                        ui.set_update_available(false);
+                        ui.set_updater_progress(0.0);
+                        ui.set_updater_state(text.as_str().into());
+                    }
+                    BackendEvent::UpdateDownloading => {
+                        ui.set_update_checking(false);
+                        ui.set_update_downloading(true);
+                        ui.set_update_paused(false);
+                        ui.set_updater_state(state.i18n.t("update.downloading").into());
+                    }
+                    BackendEvent::UpdateVerifying => {
+                        ui.set_update_downloading(false);
+                        ui.set_update_paused(false);
+                        ui.set_updater_state(state.i18n.t("update.verifying").into());
+                    }
+                    BackendEvent::UpdatePaused { downloaded, total } => {
+                        let percent = total
+                            .filter(|total| *total > 0)
+                            .map(|total| downloaded as f32 / total as f32)
+                            .unwrap_or(0.0);
+                        ui.set_updater_progress(percent);
+                        let text = match total {
+                            Some(total) if total > 0 => format!(
+                                "{} · {:.0}% · {} / {}",
+                                state.i18n.t("update.paused"),
+                                percent * 100.0,
+                                format_bytes(downloaded),
+                                format_bytes(total)
+                            ),
+                            _ => format!(
+                                "{} · {}",
+                                state.i18n.t("update.paused"),
+                                format_bytes(downloaded)
+                            ),
+                        };
+                        ui.set_updater_state(text.into());
+                        ui.set_update_downloading(false);
+                        ui.set_update_paused(true);
                     }
                     BackendEvent::UpdateProgress { downloaded, total } => {
                         let percent = total
@@ -2922,6 +3039,9 @@ pub fn run() -> Result<()> {
                         // for this check when auto-update fired at startup.
                         ui.set_updater_progress(0.0);
                         ui.set_updater_state(message.into());
+                        ui.set_update_checking(false);
+                        ui.set_update_downloading(false);
+                        ui.set_update_paused(false);
                     }
                     BackendEvent::UpdateReady {
                         version,
@@ -2941,6 +3061,10 @@ pub fn run() -> Result<()> {
                         state.staged_update = Some(session_path);
                         state.pending_update_after_tasks = false;
                         state.touch();
+                        ui.set_update_checking(false);
+                        ui.set_update_available(false);
+                        ui.set_update_downloading(false);
+                        ui.set_update_paused(false);
                         ui.set_update_ready(true);
                     }
                     BackendEvent::UpdateInstallReady => {
@@ -2966,6 +3090,14 @@ pub fn run() -> Result<()> {
                     }
                     BackendEvent::UpdateCheckSettled => {
                         state.update_check_in_flight = false;
+                        state.update_download_gate = None;
+                    }
+                    BackendEvent::ProxyTested { message } => {
+                        let title = state.i18n.t("proxy.test_title").to_string();
+                        ui.set_feedback_title(title.into());
+                        ui.set_feedback_message(message.into());
+                        ui.set_feedback_open(true);
+                        ui.set_proxy_testing(false);
                     }
                     BackendEvent::SteamConflict => {
                         ui.set_steam_conflict_open(true);
@@ -3756,7 +3888,11 @@ pub fn run() -> Result<()> {
         let _ = tx.send(Command::RefreshAllCatalogSources);
     });
     let tx = command_tx.clone();
+    let weak = ui.as_weak();
     ui.on_test_proxy(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_proxy_testing(true);
+        }
         let _ = tx.send(Command::TestProxy);
     });
     let tx = command_tx.clone();
@@ -3764,34 +3900,43 @@ pub fn run() -> Result<()> {
         let _ = tx.send(Command::ExportDiagnostics);
     });
     let tx = command_tx.clone();
+    ui.on_check_updates(move || {
+        let _ = tx.send(Command::CheckUpdates { download: false });
+    });
+    let tx = command_tx.clone();
+    ui.on_download_update(move || {
+        let _ = tx.send(Command::CheckUpdates { download: true });
+    });
+    let tx = command_tx.clone();
+    ui.on_pause_update(move || {
+        let _ = tx.send(Command::PauseUpdateDownload);
+    });
+    let tx = command_tx.clone();
     let state = state_arc.clone();
     let weak = ui.as_weak();
-    ui.on_check_updates(move || {
+    ui.on_install_update(move || {
         let Some(ui) = weak.upgrade() else { return };
-        if ui.get_update_ready() {
-            let active = state
-                .lock()
-                .map(|state| state.queue.active_task().is_some())
-                .unwrap_or(false);
-            if active {
-                ui.set_update_confirm_open(true);
-                return;
-            }
-            let result = match state.lock() {
-                Ok(state) => spawn_staged_update(&state),
-                Err(_) => Err("application state was poisoned".into()),
-            };
-            match result {
-                Ok(()) => request_quit(&state, &tx),
-                Err(error) => {
-                    ui.set_notice(redact(&format!("update helper failed: {error}")).into());
-                }
-            }
+        if !ui.get_update_ready() {
             return;
         }
-        // The first click prepares a verified update. Once ready, the same
-        // action asks how to handle active work before starting the helper.
-        let _ = tx.send(Command::CheckUpdates { download: true });
+        let active = state
+            .lock()
+            .map(|state| state.queue.active_task().is_some())
+            .unwrap_or(false);
+        if active {
+            ui.set_update_confirm_open(true);
+            return;
+        }
+        let result = match state.lock() {
+            Ok(state) => spawn_staged_update(&state),
+            Err(_) => Err("application state was poisoned".into()),
+        };
+        match result {
+            Ok(()) => request_quit(&state, &tx),
+            Err(error) => {
+                ui.set_notice(redact(&format!("update helper failed: {error}")).into());
+            }
+        }
     });
     let tx = command_tx.clone();
     let weak_ui = ui.as_weak();

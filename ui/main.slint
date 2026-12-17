@@ -152,6 +152,7 @@ export struct UiText {
     proxy-placeholder: string,
     proxy-hint: string,
     test-proxy: string,
+    testing-proxy: string,
     clear-catalog-cache: string,
 
     account-credentials: string,
@@ -173,7 +174,11 @@ export struct UiText {
     update-channel: string,
     stable: string,
     preview: string,
-    install-update: string,
+    check-updates: string,
+    checking-updates: string,
+    download-update: string,
+    pause-update: string,
+    resume-update: string,
     quit-and-install-update: string,
     update-confirm-title: string,
     update-confirm-body: string,
@@ -805,9 +810,15 @@ export component MainWindow inherits Window {
     in-out property <string> manual-steamcmd-path;
     in-out property <string> servers-root;
     in-out property <string> proxy-url;
+    in-out property <bool> proxy-testing: false;
     in-out property <string> settings-hint;
     in-out property <string> updater-state: "未检查更新";
     in-out property <float> updater-progress: 0;
+    in-out property <bool> update-checking: false;
+    in-out property <bool> update-available: false;
+    in-out property <bool> update-downloading: false;
+    in-out property <bool> update-paused: false;
+    in-out property <string> update-version;
     in-out property <bool> update-ready: false;
     in-out property <bool> update-confirm-open: false;
     in-out property <bool> steam-conflict-open: false;
@@ -887,6 +898,9 @@ export component MainWindow inherits Window {
     callback export-diagnostics();
     callback test-proxy();
     callback check-updates();
+    callback download-update();
+    callback pause-update();
+    callback install-update();
     callback quit-app();
     callback close-to-tray();
     callback setup-next();
@@ -1723,7 +1737,8 @@ export component MainWindow inherits Window {
                         accepted(text) => { root.settings-changed(); }
                     }
                     Action {
-                        text: root.labels.test_proxy;
+                        text: root.proxy-testing ? root.labels.testing-proxy : root.labels.test_proxy;
+                        enabled: !root.proxy-testing;
                         clicked => { root.test-proxy(); }
                     }
                     Hint {
@@ -1929,11 +1944,37 @@ export component MainWindow inherits Window {
                     Label { text: root.settings-hint; height: 18px; }
                     HorizontalLayout {
                         spacing: 8px;
-                        Action {
-                            text: root.update-ready
-                                ? root.labels.quit-and-install-update
-                                : root.labels.install-update;
+                        // 没有检查到更新之前，只提供“检查更新”；下载与安装入口
+                        // 只在确实有更新时出现。
+                        if !root.update-ready && !root.update-available && !root.update-downloading && !root.update-paused : Action {
+                            text: root.update-checking ? root.labels.checking-updates : root.labels.check-updates;
+                            enabled: !root.update-checking;
                             clicked => { root.check-updates(); }
+                        }
+                        if root.update-available && !root.update-downloading && !root.update-paused : Action {
+                            text: root.labels.download-update;
+                            primary: true;
+                            clicked => { root.download-update(); }
+                        }
+                        if root.update-available && !root.update-downloading && !root.update-paused : Action {
+                            text: root.update-checking ? root.labels.checking-updates : root.labels.check-updates;
+                            quiet: true;
+                            enabled: !root.update-checking;
+                            clicked => { root.check-updates(); }
+                        }
+                        if root.update-downloading : Action {
+                            text: root.labels.pause-update;
+                            clicked => { root.pause-update(); }
+                        }
+                        if root.update-paused : Action {
+                            text: root.labels.resume-update;
+                            primary: true;
+                            clicked => { root.download-update(); }
+                        }
+                        if root.update-ready : Action {
+                            text: root.labels.quit-and-install-update;
+                            primary: true;
+                            clicked => { root.install-update(); }
                         }
                         Action { text: root.labels.export-diagnostics; clicked => { root.export-diagnostics(); } }
                         Rectangle { horizontal-stretch: 1; background: transparent; }

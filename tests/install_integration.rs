@@ -234,6 +234,7 @@ async fn no_subscription_is_labelled_by_login_mode() {
         },
     )
     .await;
+    std::env::remove_var("FAKE_STEAMCMD_ANONYMOUS_REJECTED");
 
     let error = result.expect_err("unlicensed account install must fail");
     assert!(
